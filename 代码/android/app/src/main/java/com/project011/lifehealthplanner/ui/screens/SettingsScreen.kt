@@ -29,6 +29,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -47,6 +48,12 @@ fun SettingsScreen(state: AppUiState, viewModel: AppViewModel, onDismiss: () -> 
     var serverUrl by remember(state.companionServer) { mutableStateOf(state.companionServer.ifBlank { "https://" }) }
     var code by remember { mutableStateOf("") }
     var recoveryPassword by remember { mutableStateOf("") }
+    DisposableEffect(Unit) {
+        onDispose {
+            recoveryPassword = ""
+            code = ""
+        }
+    }
     val context = LocalContext.current
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json"),
@@ -198,7 +205,7 @@ fun SettingsScreen(state: AppUiState, viewModel: AppViewModel, onDismiss: () -> 
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Column(Modifier.weight(1f)) {
                         Text("生物识别锁")
-                        Text("下次启动生效", style = MaterialTheme.typography.bodySmall)
+                        Text("冷启动及切入后台超过 60 秒后重新锁定", style = MaterialTheme.typography.bodySmall)
                     }
                     Switch(
                         checked = state.profile?.appLockEnabled == true,
@@ -210,11 +217,17 @@ fun SettingsScreen(state: AppUiState, viewModel: AppViewModel, onDismiss: () -> 
                     onValueChange = { recoveryPassword = it },
                     label = { Text("备份恢复密码") },
                     visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
-                        onClick = { viewModel.backup(recoveryPassword) },
+                        onClick = {
+                            val chars = recoveryPassword.toCharArray()
+                            recoveryPassword = ""
+                            viewModel.backup(chars)
+                        },
                         enabled = state.paired && recoveryPassword.length >= 10,
                         modifier = Modifier.weight(1f),
                     ) {
@@ -222,7 +235,11 @@ fun SettingsScreen(state: AppUiState, viewModel: AppViewModel, onDismiss: () -> 
                         Text("备份", Modifier.padding(start = 6.dp))
                     }
                     OutlinedButton(
-                        onClick = { viewModel.restore(recoveryPassword) },
+                        onClick = {
+                            val chars = recoveryPassword.toCharArray()
+                            recoveryPassword = ""
+                            viewModel.restore(chars)
+                        },
                         enabled = state.paired && recoveryPassword.length >= 10,
                         modifier = Modifier.weight(1f),
                     ) {

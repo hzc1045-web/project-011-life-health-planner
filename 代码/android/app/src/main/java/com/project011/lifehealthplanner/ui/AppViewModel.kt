@@ -5,10 +5,15 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.gson.Gson
 import com.project011.lifehealthplanner.LifeHealthApplication
+import com.project011.lifehealthplanner.data.AppRepository
 import com.project011.lifehealthplanner.data.IQOO_WATCH_DAILY_SOURCE
 import com.project011.lifehealthplanner.data.ManualHealthValue
+import com.project011.lifehealthplanner.data.local.DatabaseInitState
+import com.project011.lifehealthplanner.data.local.HealthRecordEntity
 import com.project011.lifehealthplanner.data.local.LifeGoalEntity
 import com.project011.lifehealthplanner.data.local.MedicationEntity
+import com.project011.lifehealthplanner.data.local.PlanEntity
+import com.project011.lifehealthplanner.data.local.PlanItemEntity
 import com.project011.lifehealthplanner.data.local.UserProfileEntity
 import com.project011.lifehealthplanner.domain.PlanPeriod
 import com.project011.lifehealthplanner.domain.RiskDetector
@@ -17,62 +22,128 @@ import com.project011.lifehealthplanner.health.HealthConnectAvailability
 import com.project011.lifehealthplanner.health.HealthConnectUiStatus
 import com.project011.lifehealthplanner.health.StepCounterTimeoutException
 import com.project011.lifehealthplanner.health.StepCounterUnavailableException
+import com.project011.lifehealthplanner.security.AppLockToggleDecision
+import com.project011.lifehealthplanner.security.evaluateAppLockToggle
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.filterIsInstance
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import java.time.Instant
-import java.util.UUID
+import retrofit2.HttpException
 import java.io.IOException
 import java.net.SocketTimeoutException
-import retrofit2.HttpException
+import java.time.Instant
+import java.util.UUID
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class AppViewModel(application: Application) : AndroidViewModel(application) {
-    private val repository = (application as LifeHealthApplication).repository
+    private val app: LifeHealthApplication = application as LifeHealthApplication
+    private val appLockController = app.appLockController
+    private val deviceCredentialChecker = app.deviceCredentialChecker
+    private val healthConnect = app.healthConnectManager
     private val transient = MutableStateFlow(AppUiState())
 
-    private val personalData = combine(
-        repository.profile,
-        repository.goals,
-        repository.healthRecords,
-        repository.medications,
-    ) { profile, goals, healthRecords, medications ->
-        PersonalData(profile, goals, healthRecords, medications)
-    }
-
-    private val planningData = combine(repository.plans, repository.planItems) { plans, planItems ->
-        PlanningData(plans, planItems)
+    private val repositorySnapshot: Flow<RepositorySnapshot> = app.bootstrapState.flatMapLatest { dbState ->
+        when (dbState) {
+            is DatabaseInitState.Opening -> flowOf(RepositorySnapshot(databaseState = dbState))
+            is DatabaseInitState.Failed -> flowOf(RepositorySnapshot(databaseState = dbState))
+            is DatabaseInitState.Ready -> {
+                val repo = dbState.value
+                val personalData = combine(
+                    repo.profile,
+                    repo.goals,
+                    repo.healthRecords,
+                    repo.medications,
+                ) { profile, goals, healthRecords, medications ->
+                    PersonalData(profile, goals, healthRecords, medications)
+                }
+                val planningData = combine(repo.plans, repo.planItems) { plans, planItems ->
+                    PlanningData(plans, planItems)
+                }
+                combine(personalData, planningData) { personal, planning ->
+                    RepositorySnapshot(
+                        databaseState = dbState,
+                        repository = repo,
+                        profileLoaded = true,
+                        personal = personal,
+                        planning = planning,
+                    )
+                }.onStart {
+                    emit(
+                        RepositorySnapshot(
+                            databaseState = dbState,
+                            repository = repo,
+                            profileLoaded = false,
+                        ),
+                    )
+                }
+            }
+        }
     }
 
     val state: StateFlow<AppUiState> = combine(
-        personalData,
-        planningData,
+        repositorySnapshot,
+        appLockController.sessionUnlocked,
         transient,
-    ) { personal, planning, current ->
-        current.copy(
-            profile = personal.profile,
-            goals = personal.goals,
-            healthRecords = personal.healthRecords,
-            medications = personal.medications,
-            plans = planning.plans,
-            planItems = planning.planItems,
-            paired = repository.isPaired(),
-            companionServer = repository.companionServer(),
+    ) { snapshot, sessionUnlocked, current ->
+        val startupState = resolveAppStartupState(
+            databaseState = snapshot.databaseState,
+            profileLoaded = snapshot.profileLoaded,
+            profile = snapshot.personal.profile,
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AppUiState())
+        val isAppLocked = startupState is AppStartupState.Ready &&
+            startupState.appLockEnabled &&
+            !sessionUnlocked
+        val repo = snapshot.repository
+        current.copy(
+            startupState = startupState,
+            isAppLocked = isAppLocked,
+            profile = snapshot.personal.profile,
+            goals = snapshot.personal.goals,
+            healthRecords = snapshot.personal.healthRecords,
+            medications = snapshot.personal.medications,
+            plans = snapshot.planning.plans,
+            planItems = snapshot.planning.planItems,
+            paired = repo?.isPaired() == true,
+            companionServer = repo?.companionServer().orEmpty(),
+        )
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, AppUiState())
 
     init {
-        refreshHealthConnectStatus()
-        if (repository.isPaired()) {
-            viewModelScope.launch { runCatching { updateCompanionStatus() } }
+        viewModelScope.launch {
+            val repo = app.bootstrapState
+                .filterIsInstance<DatabaseInitState.Ready<AppRepository>>()
+                .first()
+                .value
+            refreshHealthConnectStatus(repo)
+            if (repo.isPaired()) {
+                try {
+                    updateCompanionStatus(repo)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    // Connection status is already reflected in transient state.
+                }
+            }
         }
     }
 
     fun clearMessage() = transient.update { it.copy(message = null) }
+
+    fun onAppUnlocked() = appLockController.onAuthenticationSucceeded()
+
+    fun retryDatabaseInit() = app.retryDatabaseInit()
 
     fun saveOnboarding(
         displayName: String,
@@ -90,7 +161,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         weeklyBudget: Double?,
     ) = launchAction("个人画像已保存") {
         val gson = Gson()
-        repository.saveProfile(
+        requireRepository().saveProfile(
             UserProfileEntity(
                 displayName = displayName.trim(),
                 birthDate = birthDate.trim(),
@@ -114,15 +185,49 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setAppLock(enabled: Boolean) {
         val profile = state.value.profile ?: return
-        launchAction(if (enabled) "应用锁已开启" else "应用锁已关闭") {
-            repository.saveProfile(profile.copy(appLockEnabled = enabled, updatedAt = System.currentTimeMillis()))
+        val decision = evaluateAppLockToggle(
+            targetEnabled = enabled,
+            hasDeviceCredential = if (enabled) deviceCredentialChecker.canAuthenticate() else false,
+        )
+        when (decision) {
+            AppLockToggleDecision.REJECTED_NO_CREDENTIAL -> {
+                transient.update {
+                    it.copy(
+                        message = "设备未设置可用的指纹、面容或锁屏凭据，请先在系统设置中启用后再开启应用锁",
+                    )
+                }
+            }
+            AppLockToggleDecision.ENABLED -> {
+                launchAction("应用锁已开启") {
+                    val repo = requireRepository()
+                    appLockController.onAppLockEnabledInSession()
+                    repo.saveProfile(
+                        profile.copy(
+                            appLockEnabled = true,
+                            updatedAt = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+            }
+            AppLockToggleDecision.DISABLED -> {
+                launchAction("应用锁已关闭") {
+                    val repo = requireRepository()
+                    repo.saveProfile(
+                        profile.copy(
+                            appLockEnabled = false,
+                            updatedAt = System.currentTimeMillis(),
+                        ),
+                    )
+                    appLockController.onAppLockDisabled()
+                }
+            }
         }
     }
 
     fun addGoal(domain: String, title: String, target: String, priority: Int) =
         launchAction("目标已添加") {
             require(title.isNotBlank()) { "请输入目标名称" }
-            repository.saveGoal(
+            requireRepository().saveGoal(
                 LifeGoalEntity(
                     id = UUID.randomUUID().toString(),
                     domain = domain,
@@ -136,7 +241,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun addMedication(name: String, ingredient: String, dose: String, schedule: String) =
         launchAction("药物记录已保存") {
             require(name.isNotBlank()) { "请输入药物名称" }
-            repository.saveMedication(
+            requireRepository().saveMedication(
                 MedicationEntity(
                     id = UUID.randomUUID().toString(),
                     name = name.trim(),
@@ -149,19 +254,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun addHealthRecord(kind: String, value: String, unit: String) = launchAction("健康记录已保存") {
         val parsed = value.toDoubleOrNull() ?: error("请输入有效数值")
-        repository.saveManualHealth(kind, parsed, unit)
+        requireRepository().saveManualHealth(kind, parsed, unit)
     }
 
     fun addHealthDailyReport(entries: Map<String, String>) = launchAction("手环日报已保存") {
         val values = parseManualHealthDailyReport(entries)
-        repository.saveManualHealthRecords(
+        requireRepository().saveManualHealthRecords(
             values = values,
             source = IQOO_WATCH_DAILY_SOURCE,
         )
     }
 
     fun syncHealthConnect() = launchAction(null) {
-        val result = repository.syncHealthConnect()
+        val result = requireRepository().syncHealthConnect()
         transient.update {
             it.copy(
                 healthGrantedPermissionCount = result.grantedTypeCount,
@@ -172,7 +277,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Reads the phone hardware counter; this remains usable without Health Connect. */
     fun readOnDeviceSteps() = launchAction(null) {
-        val snapshot = repository.readOnDeviceSteps()
+        val snapshot = requireRepository().readOnDeviceSteps()
         transient.update {
             it.copy(
                 onDeviceStepPermissionGranted = true,
@@ -191,6 +296,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun generatePlan(focus: String, useAi: Boolean, days: Int) = launchAction(null) {
+        val repo = requireRepository()
         val snapshot = state.value
         val profileText = snapshot.profile?.let {
             // The profile is stored as JSON arrays; matching the serialized
@@ -211,10 +317,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val start = period.start
         val end = period.end
         val draftAndValidation = if (useAi) {
-            repository.requestAiPlan(focus, start, end, state.value.companionProviderId)
+            repo.requestAiPlan(focus, start, end, state.value.companionProviderId)
         } else {
-            val draft = repository.createOfflinePlan(start, end)
-            draft to repository.validateDraft(draft, start, end)
+            val draft = repo.createOfflinePlan(start, end)
+            draft to repo.validateDraft(draft, start, end)
         }
         transient.update {
             it.copy(
@@ -233,7 +339,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val startMillis = snapshot.draftPeriodStart ?: error("草案周期已失效，请重新生成")
         val endMillis = snapshot.draftPeriodEnd ?: error("草案周期已失效，请重新生成")
         val period = PlanPeriod.fromEpochMillis(startMillis, endMillis)
-        val confirmation = repository.confirmPlan(draft, period.start, period.end)
+        val confirmation = requireRepository().confirmPlan(draft, period.start, period.end)
         transient.update {
             it.copy(
                 draft = null,
@@ -247,11 +353,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun checkIn(itemId: String, status: String, difficulty: Int, energy: Int, note: String) =
         launchAction("执行状态已更新") {
-            repository.checkIn(itemId, status, difficulty, energy, note)
+            requireRepository().checkIn(itemId, status, difficulty, energy, note)
         }
 
     fun prepareExport() = launchAction(null) {
-        transient.update { it.copy(exportJson = repository.exportDataJson()) }
+        transient.update { it.copy(exportJson = requireRepository().exportDataJson()) }
     }
 
     fun exportHandled(success: Boolean) {
@@ -264,17 +370,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun pair(serverUrl: String, code: String) = launchAction("电脑配对成功") {
-        repository.pair(serverUrl.trim(), code.trim(), android.os.Build.MODEL)
-        updateCompanionStatus()
+        val repo = requireRepository()
+        repo.pair(serverUrl.trim(), code.trim(), android.os.Build.MODEL)
+        updateCompanionStatus(repo)
     }
 
     fun refreshCompanionStatus() = launchAction(null) {
-        updateCompanionStatus()
+        updateCompanionStatus(requireRepository())
         transient.update { it.copy(message = "AI 提供商状态已刷新") }
     }
 
     fun clearPairing() {
-        repository.clearPairing()
+        val repo = currentRepositoryOrNull() ?: return
+        repo.clearPairing()
         transient.update {
             it.copy(
                 companionProviderId = "",
@@ -291,7 +399,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         require(message.isNotBlank()) { "请输入内容" }
         transient.update { it.copy(chat = it.chat + ChatTurn(true, message.trim())) }
         val summary = state.value.chat.takeLast(6).joinToString("\n") { it.text.take(300) }
-        val reply = repository.requestChat(
+        val reply = requireRepository().requestChat(
             message.trim(),
             summary,
             state.value.companionProviderId,
@@ -301,13 +409,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun backup(password: String) = launchAction(null) {
-        val id = repository.uploadEncryptedBackup(password.toCharArray())
+    fun backup(password: CharArray) = launchSensitiveAction(password) { repo ->
+        val id = repo.uploadEncryptedBackup(password)
         transient.update { it.copy(message = "加密备份已保存：$id") }
     }
 
-    fun restore(password: String) = launchAction(null) {
-        val integrations = repository.restoreLatestBackup(password.toCharArray())
+    fun restore(password: CharArray) = launchSensitiveAction(password) { repo ->
+        val integrations = repo.restoreLatestBackup(password)
         transient.update {
             it.copy(message = "最新备份已恢复；${integrations.userMessage()}")
         }
@@ -319,20 +427,27 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         launchAction(null) {
-            val integrations = repository.rebuildPlanIntegrations()
+            val integrations = requireRepository().rebuildPlanIntegrations()
             transient.update {
                 it.copy(message = "日历权限已更新；${integrations.userMessage()}")
             }
         }
     }
 
-    fun healthPermissionContract() = repository.healthPermissionContract()
+    fun healthPermissionContract() =
+        currentRepositoryOrNull()?.healthPermissionContract() ?: healthConnect.permissionContract()
 
-    fun healthPermissions() = repository.healthPermissions()
+    fun healthPermissions() =
+        currentRepositoryOrNull()?.healthPermissions() ?: healthConnect.permissions
 
     fun refreshHealthConnectStatus() {
-        val devicePermissionGranted = repository.healthOnDeviceStepPermissionGranted()
-        if (repository.healthSdkStatus() != androidx.health.connect.client.HealthConnectClient.SDK_AVAILABLE) {
+        val repo = currentRepositoryOrNull() ?: return
+        refreshHealthConnectStatus(repo)
+    }
+
+    private fun refreshHealthConnectStatus(repo: AppRepository) {
+        val devicePermissionGranted = repo.healthOnDeviceStepPermissionGranted()
+        if (repo.healthSdkStatus() != androidx.health.connect.client.HealthConnectClient.SDK_AVAILABLE) {
             transient.update {
                 it.copy(
                     healthGrantedPermissionCount = 0,
@@ -343,7 +458,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             try {
-                val count = repository.healthGrantedPermissionCount()
+                val count = repo.healthGrantedPermissionCount()
                 transient.update {
                     it.copy(
                         healthGrantedPermissionCount = count,
@@ -364,7 +479,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun healthConnectUiStatus(): HealthConnectUiStatus {
-        val availability = when (repository.healthSdkStatus()) {
+        val repo = currentRepositoryOrNull()
+        val sdkStatus = repo?.healthSdkStatus() ?: healthConnect.sdkStatus()
+        val availability = when (sdkStatus) {
             androidx.health.connect.client.HealthConnectClient.SDK_AVAILABLE ->
                 HealthConnectAvailability.AVAILABLE
             androidx.health.connect.client.HealthConnectClient.SDK_UNAVAILABLE_PROVIDER_UPDATE_REQUIRED ->
@@ -374,10 +491,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         return HealthConnectUiStatus(
             availability = availability,
             hasSyncedRecords = state.value.healthRecords.any { it.source.startsWith("health_connect:") },
-            onDeviceStepCountingAvailable = repository.healthOnDeviceStepCountingAvailable(),
+            onDeviceStepCountingAvailable =
+                repo?.healthOnDeviceStepCountingAvailable() ?: healthConnect.onDeviceStepCountingAvailable(),
             onDeviceStepPermissionGranted = state.value.onDeviceStepPermissionGranted,
             grantedPermissionCount = state.value.healthGrantedPermissionCount,
-            requestedPermissionCount = repository.healthPermissions().size,
+            requestedPermissionCount = (repo?.healthPermissions() ?: healthConnect.permissions).size,
         )
     }
 
@@ -388,12 +506,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun healthConnectNeedsUpdate() = healthConnectUiStatus().needsUpdate
 
     fun openHealthConnectManagement() = launchAction(null) {
-        repository.openHealthConnectManagement()
+        requireRepository().openHealthConnectManagement()
     }
 
-    private suspend fun updateCompanionStatus() {
+    private fun currentRepositoryOrNull(): AppRepository? =
+        (app.bootstrapState.value as? DatabaseInitState.Ready)?.value
+
+    private fun requireRepository(): AppRepository =
+        currentRepositoryOrNull() ?: error("本地数据库尚未就绪，请稍候重试")
+
+    private suspend fun updateCompanionStatus(repo: AppRepository) {
         try {
-            val status = repository.companionStatus()
+            val status = repo.companionStatus()
             transient.update {
                 it.copy(
                     companionProviderId = status.activeProvider,
@@ -411,6 +535,37 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             throw error
+        }
+    }
+
+    private fun launchSensitiveAction(
+        secret: CharArray,
+        action: suspend (AppRepository) -> Unit,
+    ) {
+        var job: Job? = null
+        try {
+            job = viewModelScope.launch {
+                transient.update { it.copy(loading = true, message = null) }
+                try {
+                    action(requireRepository())
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    transient.update { state ->
+                        state.copy(message = userFacingMessage(error))
+                    }
+                } finally {
+                    secret.fill('\u0000')
+                    transient.update { it.copy(loading = false) }
+                }
+            }
+            job.invokeOnCompletion {
+                secret.fill('\u0000')
+            }
+        } finally {
+            if (job == null) {
+                secret.fill('\u0000')
+            }
         }
     }
 
@@ -456,18 +611,24 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         .map(String::trim)
         .filter(String::isNotBlank)
 
-    private fun healthUnit(kind: String): String = manualHealthUnit(kind)
-
     private data class PersonalData(
-        val profile: UserProfileEntity?,
-        val goals: List<LifeGoalEntity>,
-        val healthRecords: List<com.project011.lifehealthplanner.data.local.HealthRecordEntity>,
-        val medications: List<MedicationEntity>,
+        val profile: UserProfileEntity? = null,
+        val goals: List<LifeGoalEntity> = emptyList(),
+        val healthRecords: List<HealthRecordEntity> = emptyList(),
+        val medications: List<MedicationEntity> = emptyList(),
     )
 
     private data class PlanningData(
-        val plans: List<com.project011.lifehealthplanner.data.local.PlanEntity>,
-        val planItems: List<com.project011.lifehealthplanner.data.local.PlanItemEntity>,
+        val plans: List<PlanEntity> = emptyList(),
+        val planItems: List<PlanItemEntity> = emptyList(),
+    )
+
+    private data class RepositorySnapshot(
+        val databaseState: DatabaseInitState<AppRepository>,
+        val repository: AppRepository? = null,
+        val profileLoaded: Boolean = false,
+        val personal: PersonalData = PersonalData(),
+        val planning: PlanningData = PlanningData(),
     )
 }
 

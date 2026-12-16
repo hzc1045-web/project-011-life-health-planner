@@ -4,7 +4,10 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import java.io.IOException
+import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.security.ProviderException
 import java.security.SecureRandom
 import java.util.UUID
 import javax.crypto.Cipher
@@ -44,19 +47,39 @@ class SecurePreferences(context: Context) {
         val server = preferences.getString("server_url", null) ?: return null
         val encrypted = preferences.getString("token", null) ?: return null
         val iv = preferences.getString("token_iv", null) ?: return null
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, decode(iv)))
-        val token = cipher.doFinal(decode(encrypted)).toString(Charsets.UTF_8)
-        return CompanionCredentials(server, getOrCreateDeviceId(), token)
+        return try {
+            val secretKey = getExistingKey() ?: return null
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(128, decode(iv)))
+            val decrypted = cipher.doFinal(decode(encrypted))
+            try {
+                val token = decrypted.toString(Charsets.UTF_8)
+                CompanionCredentials(server, getOrCreateDeviceId(), token)
+            } finally {
+                decrypted.fill(0)
+            }
+        } catch (_: GeneralSecurityException) {
+            null
+        } catch (_: IllegalArgumentException) {
+            null
+        } catch (_: ProviderException) {
+            null
+        } catch (_: IOException) {
+            null
+        }
     }
 
     fun clearCompanion() {
         preferences.edit().remove("server_url").remove("token").remove("token_iv").apply()
     }
 
-    private fun getOrCreateKey(): SecretKey {
+    private fun getExistingKey(): SecretKey? {
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (keyStore.getKey(alias, null) as? SecretKey)?.let { return it }
+        return keyStore.getKey(alias, null) as? SecretKey
+    }
+
+    private fun getOrCreateKey(): SecretKey {
+        getExistingKey()?.let { return it }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
         generator.init(
             KeyGenParameterSpec.Builder(

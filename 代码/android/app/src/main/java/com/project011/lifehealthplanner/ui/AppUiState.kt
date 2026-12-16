@@ -11,6 +11,8 @@ import com.project011.lifehealthplanner.data.remote.PlanDraftDto
 import com.project011.lifehealthplanner.domain.PlanValidationResult
 
 data class AppUiState(
+    val startupState: AppStartupState = AppStartupState.Loading,
+    val isAppLocked: Boolean = false,
     val profile: UserProfileEntity? = null,
     val goals: List<LifeGoalEntity> = emptyList(),
     val healthRecords: List<HealthRecordEntity> = emptyList(),

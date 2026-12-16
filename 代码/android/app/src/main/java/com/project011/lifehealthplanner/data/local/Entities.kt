@@ -1,10 +1,12 @@
 package com.project011.lifehealthplanner.data.local
 
+import androidx.annotation.Keep
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
+@Keep
 @Entity(tableName = "user_profile")
 data class UserProfileEntity(
     @PrimaryKey val id: Int = 1,
@@ -27,6 +29,7 @@ data class UserProfileEntity(
     val updatedAt: Long = System.currentTimeMillis(),
 )
 
+@Keep
 @Entity(tableName = "health_records", indices = [Index("kind"), Index("observedAt")])
 data class HealthRecordEntity(
     @PrimaryKey val id: String,
@@ -37,6 +40,7 @@ data class HealthRecordEntity(
     val source: String,
 )
 
+@Keep
 @Entity(tableName = "medications", indices = [Index("activeIngredient")])
 data class MedicationEntity(
     @PrimaryKey val id: String,
@@ -48,6 +52,7 @@ data class MedicationEntity(
     val createdAt: Long = System.currentTimeMillis(),
 )
 
+@Keep
 @Entity(tableName = "life_goals", indices = [Index("domain"), Index("status")])
 data class LifeGoalEntity(
     @PrimaryKey val id: String,
@@ -60,6 +65,7 @@ data class LifeGoalEntity(
     val createdAt: Long = System.currentTimeMillis(),
 )
 
+@Keep
 @Entity(tableName = "constraints", indices = [Index("kind")])
 data class ConstraintEntity(
     @PrimaryKey val id: String,
@@ -69,6 +75,7 @@ data class ConstraintEntity(
     val createdAt: Long = System.currentTimeMillis(),
 )
 
+@Keep
 @Entity(tableName = "plans", indices = [Index("periodStart"), Index("status")])
 data class PlanEntity(
     @PrimaryKey val id: String,
@@ -84,6 +91,7 @@ data class PlanEntity(
     val createdAt: Long = System.currentTimeMillis(),
 )
 
+@Keep
 @Entity(
     tableName = "plan_items",
     foreignKeys = [
@@ -113,6 +121,7 @@ data class PlanItemEntity(
     val status: String = "planned",
 )
 
+@Keep
 @Entity(
     tableName = "check_ins",
     indices = [Index("planItemId"), Index("createdAt")],
@@ -127,6 +136,7 @@ data class CheckInEntity(
     val createdAt: Long = System.currentTimeMillis(),
 )
 
+@Keep
 @Entity(tableName = "risk_alerts", indices = [Index("level"), Index("createdAt")])
 data class RiskAlertEntity(
     @PrimaryKey val id: String,
@@ -137,6 +147,7 @@ data class RiskAlertEntity(
     val resolvedAt: Long? = null,
 )
 
+@Keep
 @Entity(tableName = "calendar_links")
 data class CalendarLinkEntity(
     @PrimaryKey val planItemId: String,
@@ -144,6 +155,7 @@ data class CalendarLinkEntity(
     val calendarId: Long,
 )
 
+@Keep
 @Entity(tableName = "ai_consent_receipts", indices = [Index("createdAt")])
 data class AiConsentReceiptEntity(
     @PrimaryKey val id: String,
@@ -152,6 +164,7 @@ data class AiConsentReceiptEntity(
     val createdAt: Long = System.currentTimeMillis(),
 )
 
+@Keep
 @Entity(tableName = "backup_manifests", indices = [Index("createdAt")])
 data class BackupManifestEntity(
     @PrimaryKey val id: String,

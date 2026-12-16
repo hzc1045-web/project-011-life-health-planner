@@ -1,5 +1,6 @@
 package com.project011.lifehealthplanner.data
 
+import androidx.annotation.Keep
 import com.project011.lifehealthplanner.data.local.AiConsentReceiptEntity
 import com.project011.lifehealthplanner.data.local.BackupManifestEntity
 import com.project011.lifehealthplanner.data.local.CalendarLinkEntity
@@ -13,6 +14,7 @@ import com.project011.lifehealthplanner.data.local.PlanItemEntity
 import com.project011.lifehealthplanner.data.local.RiskAlertEntity
 import com.project011.lifehealthplanner.data.local.UserProfileEntity
 
+@Keep
 data class BackupPayload(
     val version: Int = 1,
     val exportedAt: Long,

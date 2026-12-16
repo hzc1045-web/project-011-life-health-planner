@@ -342,20 +342,24 @@ class AppRepository(
     }
 
     suspend fun uploadEncryptedBackup(password: CharArray): String {
-        val credentials = securePreferences.credentials() ?: error("尚未配对电脑")
-        val envelope = BackupCrypto.encrypt(gson.toJson(exportPayload()), password)
-        val receipt = CompanionClient.authenticated(credentials)
-            .uploadBackup(credentials.deviceId, envelope)
-        dao.saveBackupManifest(
-            BackupManifestEntity(
-                id = UUID.randomUUID().toString(),
-                createdAt = System.currentTimeMillis(),
-                sha256 = receipt.sha256,
-                serverReceiptId = receipt.backupId,
-                status = "uploaded",
-            ),
-        )
-        return receipt.backupId
+        try {
+            val credentials = securePreferences.credentials() ?: error("尚未配对电脑")
+            val envelope = BackupCrypto.encrypt(gson.toJson(exportPayload()), password)
+            val receipt = CompanionClient.authenticated(credentials)
+                .uploadBackup(credentials.deviceId, envelope)
+            dao.saveBackupManifest(
+                BackupManifestEntity(
+                    id = UUID.randomUUID().toString(),
+                    createdAt = System.currentTimeMillis(),
+                    sha256 = receipt.sha256,
+                    serverReceiptId = receipt.backupId,
+                    status = "uploaded",
+                ),
+            )
+            return receipt.backupId
+        } finally {
+            password.fill('\u0000')
+        }
     }
 
     suspend fun exportDataJson(): String = gson.toJson(
@@ -367,52 +371,56 @@ class AppRepository(
     )
 
     suspend fun restoreLatestBackup(password: CharArray): PlanIntegrationResult {
-        val credentials = securePreferences.credentials() ?: error("尚未配对电脑")
-        val envelope = CompanionClient.authenticated(credentials).latestBackup(credentials.deviceId)
-        val payload = gson.fromJson(
-            BackupCrypto.decrypt(envelope, password),
-            BackupPayload::class.java,
-        )
-        require(payload.version == 1) { "不支持的备份版本" }
-        val oldPlanItemIds = dao.getPlanItems().map { it.id }
-        val oldCalendarLinks = dao.getCalendarLinks()
-        database.withTransaction {
-            dao.clearCheckIns()
-            dao.clearPlanItems()
-            dao.clearPlans()
-            dao.clearGoals()
-            dao.clearMedications()
-            dao.clearHealthRecords()
-            dao.clearConstraints()
-            dao.clearRiskAlerts()
-            dao.clearCalendarLinks()
-            dao.clearConsentReceipts()
-            dao.clearBackupManifests()
-            // A backup without a profile represents an intentionally empty
-            // profile; clear the existing row before conditionally restoring it.
-            dao.clearProfile()
-            payload.profile?.let { dao.saveProfile(it) }
-            // A hardware step snapshot is tied to the old phone's boot cycle;
-            // restoring it on a new device would present stale steps as current.
-            dao.saveHealthRecords(
-                payload.healthRecords.filterNot { it.source == OnDeviceStepSnapshot.SOURCE },
+        try {
+            val credentials = securePreferences.credentials() ?: error("尚未配对电脑")
+            val envelope = CompanionClient.authenticated(credentials).latestBackup(credentials.deviceId)
+            val payload = gson.fromJson(
+                BackupCrypto.decrypt(envelope, password),
+                BackupPayload::class.java,
             )
-            dao.saveMedications(payload.medications)
-            dao.saveGoals(payload.goals)
-            dao.saveConstraints(payload.constraints)
-            dao.savePlans(payload.plans)
-            dao.savePlanItems(payload.planItems)
-            dao.saveCheckIns(payload.checkIns)
-            dao.saveRiskAlerts(payload.riskAlerts)
-            dao.saveConsentReceipts(payload.consentReceipts)
-            dao.saveBackupManifests(payload.backupManifests)
+            require(payload.version == 1) { "不支持的备份版本" }
+            val oldPlanItemIds = dao.getPlanItems().map { it.id }
+            val oldCalendarLinks = dao.getCalendarLinks()
+            database.withTransaction {
+                dao.clearCheckIns()
+                dao.clearPlanItems()
+                dao.clearPlans()
+                dao.clearGoals()
+                dao.clearMedications()
+                dao.clearHealthRecords()
+                dao.clearConstraints()
+                dao.clearRiskAlerts()
+                dao.clearCalendarLinks()
+                dao.clearConsentReceipts()
+                dao.clearBackupManifests()
+                // A backup without a profile represents an intentionally empty
+                // profile; clear the existing row before conditionally restoring it.
+                dao.clearProfile()
+                payload.profile?.let { dao.saveProfile(it) }
+                // A hardware step snapshot is tied to the old phone's boot cycle;
+                // restoring it on a new device would present stale steps as current.
+                dao.saveHealthRecords(
+                    payload.healthRecords.filterNot { it.source == OnDeviceStepSnapshot.SOURCE },
+                )
+                dao.saveMedications(payload.medications)
+                dao.saveGoals(payload.goals)
+                dao.saveConstraints(payload.constraints)
+                dao.savePlans(payload.plans)
+                dao.savePlanItems(payload.planItems)
+                dao.saveCheckIns(payload.checkIns)
+                dao.saveRiskAlerts(payload.riskAlerts)
+                dao.saveConsentReceipts(payload.consentReceipts)
+                dao.saveBackupManifests(payload.backupManifests)
+            }
+            return reconcilePlanIntegrations(
+                items = payload.planItems,
+                oldPlanItemIds = oldPlanItemIds,
+                oldCalendarLinks = oldCalendarLinks,
+                replaceStoredLinks = true,
+            )
+        } finally {
+            password.fill('\u0000')
         }
-        return reconcilePlanIntegrations(
-            items = payload.planItems,
-            oldPlanItemIds = oldPlanItemIds,
-            oldCalendarLinks = oldCalendarLinks,
-            replaceStoredLinks = true,
-        )
     }
 
     suspend fun rebuildPlanIntegrations(): PlanIntegrationResult {

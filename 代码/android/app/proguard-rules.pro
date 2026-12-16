@@ -1,4 +1,10 @@
--keepattributes Signature,*Annotation*
+-keepattributes Signature,InnerClasses,EnclosingMethod,*Annotation*
 -keep class net.zetetic.database.sqlcipher.** { *; }
 -dontwarn org.bouncycastle.**
+-keep @androidx.annotation.Keep class * { *; }
+-keepclassmembers @androidx.annotation.Keep class * { *; }
+-keep class com.project011.lifehealthplanner.data.BackupPayload { *; }
+-keep class com.project011.lifehealthplanner.data.local.**Entity { *; }
 -keep class com.project011.lifehealthplanner.data.remote.** { *; }
+-keep class * extends com.google.gson.reflect.TypeToken
+-keepclasseswithmembers class * { @com.google.gson.annotations.SerializedName <fields>; }
