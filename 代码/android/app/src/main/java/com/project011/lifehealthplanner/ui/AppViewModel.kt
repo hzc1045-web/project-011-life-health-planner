@@ -2,6 +2,7 @@ package com.project011.lifehealthplanner.ui
 
 import android.app.Application
 import android.content.Intent
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.gson.Gson
@@ -11,17 +12,24 @@ import com.project011.lifehealthplanner.data.IQOO_WATCH_DAILY_SOURCE
 import com.project011.lifehealthplanner.data.ManualHealthValue
 import com.project011.lifehealthplanner.data.command.CommandResult
 import com.project011.lifehealthplanner.data.local.AdHocBusyBlockEntity
+import com.project011.lifehealthplanner.data.local.CalibrationStatEntity
 import com.project011.lifehealthplanner.data.local.CommitmentEntity
 import com.project011.lifehealthplanner.data.local.CompletionLedgerEntity
+import com.project011.lifehealthplanner.data.local.ConstraintEntity
+import com.project011.lifehealthplanner.data.local.DailyReviewEntity
 import com.project011.lifehealthplanner.data.local.DatabaseInitState
 import com.project011.lifehealthplanner.data.local.HealthRecordEntity
+import com.project011.lifehealthplanner.data.local.HealthRecordV2Entity
 import com.project011.lifehealthplanner.data.local.LifeGoalEntity
 import com.project011.lifehealthplanner.data.local.MedicationEntity
 import com.project011.lifehealthplanner.data.local.PlanEntity
 import com.project011.lifehealthplanner.data.local.PlanItemEntity
 import com.project011.lifehealthplanner.data.local.RoutineBusyTemplateEntity
+import com.project011.lifehealthplanner.data.local.StepAnchorEntity
 import com.project011.lifehealthplanner.data.local.SyncOutboxEntity
 import com.project011.lifehealthplanner.data.local.UserProfileEntity
+import com.project011.lifehealthplanner.domain.health.HealthGranularity
+import com.project011.lifehealthplanner.domain.health.HealthMeasurementContext
 import com.project011.lifehealthplanner.domain.ledger.CommitmentLedgerEngine
 import com.project011.lifehealthplanner.domain.ledger.CommitmentProgress
 import com.project011.lifehealthplanner.domain.planner.PlanOption
@@ -110,7 +118,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 ) { routine, adHoc, outbox ->
                     BusyData(routine, adHoc, outbox)
                 }
-                combine(personalData, planningData, commitmentData, busyData) { personal, planning, commitment, busy ->
+                val stage2Data = combine(
+                    repo.constraints,
+                    repo.healthRecordsV2,
+                    repo.dailyReviews,
+                    repo.calibrationStats,
+                    repo.stepAnchors,
+                ) { constraints, healthV2, reviews, calStats, anchors ->
+                    Stage2Data(constraints, healthV2, reviews, calStats, anchors)
+                }
+                combine(personalData, planningData, commitmentData, busyData, stage2Data) { personal, planning, commitment, busy, stage2 ->
                     RepositorySnapshot(
                         databaseState = dbState,
                         repository = repo,
@@ -119,6 +136,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         planning = planning,
                         commitment = commitment,
                         busy = busy,
+                        stage2 = stage2,
                     )
                 }.onStart {
                     emit(
@@ -163,6 +181,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             routineBusyTemplates = snapshot.busy.routineBusyTemplates,
             adHocBusyBlocks = snapshot.busy.adHocBusyBlocks,
             syncOutbox = snapshot.busy.syncOutbox,
+            constraints = snapshot.stage2.constraints,
+            healthRecordsV2 = snapshot.stage2.healthRecordsV2,
+            dailyReviews = snapshot.stage2.dailyReviews,
+            calibrationStats = snapshot.stage2.calibrationStats,
+            stepAnchors = snapshot.stage2.stepAnchors,
             paired = repo?.isPaired() == true,
             companionServer = repo?.companionServer().orEmpty(),
         )
@@ -176,6 +199,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 .value
             refreshHealthConnectStatus(repo)
             refreshReminderMode()
+            refreshStage2Diagnostics(repo)
+            refreshCalibrationQuietly(repo)
             if (repo.isPaired()) {
                 try {
                     updateCompanionStatus(repo)
@@ -324,13 +349,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Reads the phone hardware counter; this remains usable without Health Connect. */
+    /** Reads the phone hardware counter using BOOT_COUNT + StepIntervalTracker (T9 honest interval). */
     fun readOnDeviceSteps() = launchAction(null) {
-        val snapshot = requireRepository().readOnDeviceSteps()
+        val outcome = requireRepository().readOnDeviceStepsWithTracker()
         transient.update {
             it.copy(
                 onDeviceStepPermissionGranted = true,
-                message = "已读取本机步数 ${snapshot.stepsSinceBoot} 步（自最近一次开机累计；不含 vivo/iQOO 历史数据）",
+                latestStepSummary = outcome.honestSummary,
+                message = outcome.honestSummary,
             )
         }
     }
@@ -1061,6 +1087,316 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         currentRepositoryOrNull()?.let { repo -> runCatching { repo.createExactAlarmSettingsIntent() }.getOrNull() }
     // endregion
 
+    // region Stage 2: Profile & Constraint Editing, Trustworthy Health V2, Daily Micro-Review, Calibration & SAF Backup
+    fun updateProfileInSettings(
+        displayName: String,
+        birthDate: String,
+        ageBand: String,
+        heightCm: Double?,
+        weightKg: Double?,
+        region: String,
+        emergencyNumber: String,
+        conditions: String,
+        allergies: String,
+        preferences: String,
+        workSchedule: String,
+        sleepHours: Double,
+        weeklyBudget: Double?,
+    ) = launchAction("个人画像与约束已更新") {
+        val repo = requireRepository()
+        val existing = state.value.profile
+        val gson = Gson()
+        val updated = (existing ?: UserProfileEntity()).copy(
+            id = 1,
+            displayName = displayName.trim(),
+            birthDate = birthDate.trim(),
+            ageBand = ageBand,
+            heightCm = heightCm,
+            weightKg = weightKg,
+            region = region.trim(),
+            emergencyNumber = emergencyNumber.trim(),
+            conditionsJson = gson.toJson(splitList(conditions)),
+            allergiesJson = gson.toJson(splitList(allergies)),
+            preferencesJson = gson.toJson(splitList(preferences)),
+            workSchedule = workSchedule.trim(),
+            sleepHours = sleepHours.coerceIn(4.0, 14.0),
+            weeklyBudget = weeklyBudget,
+            timezone = existing?.timezone?.ifBlank { ZoneId.systemDefault().id } ?: ZoneId.systemDefault().id,
+            onboardingComplete = true,
+            updatedAt = System.currentTimeMillis(),
+        )
+        repo.saveProfile(updated)
+        refreshStage2Diagnostics(repo)
+    }
+
+    fun upsertConstraint(
+        id: String? = null,
+        kind: String,
+        details: String,
+        isHard: Boolean,
+    ) = launchAction("约束已保存") {
+        require(details.isNotBlank()) { "请填写约束内容" }
+        val repo = requireRepository()
+        repo.saveConstraint(
+            ConstraintEntity(
+                id = id ?: "con-${UUID.randomUUID()}",
+                kind = kind.trim().ifBlank { "schedule" },
+                details = details.trim(),
+                isHard = isHard,
+                createdAt = System.currentTimeMillis(),
+            ),
+        )
+        refreshStage2Diagnostics(repo)
+    }
+
+    fun deleteConstraint(id: String) = launchAction("约束已删除") {
+        val repo = requireRepository()
+        repo.deleteConstraint(id)
+        refreshStage2Diagnostics(repo)
+    }
+
+    fun deleteMedication(id: String) = launchAction("用药记录已删除") {
+        val repo = requireRepository()
+        repo.deleteMedication(id)
+        refreshStage2Diagnostics(repo)
+    }
+
+    fun saveQuickSleepAndSteps(
+        logicalDate: LocalDate,
+        sleepText: String,
+        stepsText: String,
+    ) = launchAction(null) {
+        val sleepVal = sleepText.trim().takeIf(String::isNotEmpty)?.let {
+            it.toDoubleOrNull() ?: error("睡眠时长必须是有效数字")
+        }
+        val stepsVal = stepsText.trim().takeIf(String::isNotEmpty)?.let {
+            it.toDoubleOrNull() ?: error("步数必须是有效数字")
+        }
+        require(sleepVal != null || stepsVal != null) { "请至少填写昨晚睡眠或今日步数之一" }
+        val repo = requireRepository()
+        val warnings = repo.saveQuickSleepAndSteps(
+            logicalDate = logicalDate,
+            sleepHours = sleepVal,
+            steps = stepsVal,
+        )
+        refreshCalibrationQuietly(repo)
+        refreshStage2Diagnostics(repo)
+        val msg = if (warnings.isEmpty()) {
+            "已保存 $logicalDate 的健康快录"
+        } else {
+            warnings.joinToString("；")
+        }
+        transient.update { it.copy(message = msg) }
+    }
+
+    fun saveHealthRecordV2(
+        kind: String,
+        rawValueText: String,
+        rawUnit: String,
+        measurementContext: String = HealthMeasurementContext.UNSPECIFIED,
+        granularity: String = HealthGranularity.INSTANT,
+        logicalDate: LocalDate = LocalDate.now(),
+    ) = launchAction(null) {
+        val value = rawValueText.trim().toDoubleOrNull() ?: error("请输入有效数值")
+        val repo = requireRepository()
+        val (_, warning) = repo.saveHealthRecordV2(
+            rawKind = kind,
+            rawValue = value,
+            rawUnit = rawUnit,
+            measurementContext = measurementContext,
+            granularity = granularity,
+            logicalDate = logicalDate,
+        )
+        refreshCalibrationQuietly(repo)
+        refreshStage2Diagnostics(repo)
+        transient.update { it.copy(message = warning ?: "健康记录已保存") }
+    }
+
+    fun saveBloodPressurePair(
+        systolicText: String,
+        diastolicText: String,
+        logicalDate: LocalDate = LocalDate.now(),
+        measurementContext: String = HealthMeasurementContext.RESTING,
+    ) = launchAction(null) {
+        val sys = systolicText.trim().toDoubleOrNull() ?: error("请输入有效收缩压")
+        val dia = diastolicText.trim().toDoubleOrNull() ?: error("请输入有效舒张压")
+        val repo = requireRepository()
+        val warnings = repo.saveBloodPressurePair(sys, dia, logicalDate, measurementContext)
+        refreshStage2Diagnostics(repo)
+        transient.update { it.copy(message = warnings.firstOrNull() ?: "血压记录已成组保存") }
+    }
+
+    fun confirmHealthRecordV2Unit(recordId: String, unit: String) = launchAction(null) {
+        val repo = requireRepository()
+        val warn = repo.confirmHealthRecordV2Unit(recordId, unit)
+        transient.update { it.copy(message = warn ?: "已确认单位并完成标准化换算") }
+    }
+
+    fun confirmHealthRecordV2Outlier(recordId: String) = launchAction("已确认该条健康记录") {
+        requireRepository().confirmHealthRecordV2Outlier(recordId)
+    }
+
+    fun updateHealthRecordV2(
+        recordId: String,
+        rawValueText: String,
+        rawUnit: String,
+        context: String,
+        logicalDate: LocalDate,
+    ) = launchAction(null) {
+        val value = rawValueText.trim().toDoubleOrNull() ?: error("请输入有效数值")
+        val repo = requireRepository()
+        val warn = repo.updateHealthRecordV2(recordId, value, rawUnit, context, logicalDate)
+        refreshCalibrationQuietly(repo)
+        transient.update { it.copy(message = warn ?: "健康记录已更新") }
+    }
+
+    fun deleteHealthRecordV2(recordId: String) = launchAction("健康记录已删除") {
+        val repo = requireRepository()
+        repo.deleteHealthRecordV2(recordId)
+        refreshCalibrationQuietly(repo)
+    }
+
+    fun saveDailyMicroReview(
+        logicalDate: LocalDate = LocalDate.now(),
+        overallEnergy: String?,
+        regimeTag: String,
+        note: String,
+    ) = launchAction("晚间微复盘已保存") {
+        val repo = requireRepository()
+        repo.saveDailyReview(logicalDate, overallEnergy, regimeTag, note)
+        refreshCalibrationQuietly(repo)
+        refreshStage2Diagnostics(repo)
+    }
+
+    fun markAnomalyPeriod(startDate: LocalDate, endDate: LocalDate, regimeTag: String) =
+        launchAction("已隔离异常周期，不拉低常态校准") {
+            val repo = requireRepository()
+            repo.markAnomalyRegimeRange(startDate, endDate, regimeTag)
+            transient.update { it.copy(anomalyPromptDismissed = true) }
+            refreshCalibrationQuietly(repo)
+        }
+
+    fun dismissAnomalyPrompt() = transient.update { it.copy(anomalyPromptDismissed = true) }
+
+    fun dismissBackupReminder() = transient.update { it.copy(backupReminderDismissed = true) }
+
+    fun refreshCalibration() = launchQuietAction {
+        val repo = currentRepositoryOrNull() ?: return@launchQuietAction
+        refreshCalibrationQuietly(repo)
+    }
+
+    fun resetCalibrationCategory(statKey: String, statType: String) =
+        launchAction("已重置该类校准参数，将重新从冷启动积累") {
+            val repo = requireRepository()
+            repo.resetCalibrationCategory(statKey, statType)
+            refreshCalibrationQuietly(repo)
+        }
+
+    fun setCalendarMaskSensitive(enabled: Boolean) = launchQuietAction {
+        val repo = currentRepositoryOrNull() ?: return@launchQuietAction
+        repo.setCalendarMaskSensitiveEnabled(enabled)
+        transient.update {
+            it.copy(
+                calendarMaskSensitive = enabled,
+                message = if (enabled) {
+                    "日历脱敏已开启：健康/用药事项写入系统日历将显示为「个人安排」"
+                } else {
+                    "日历脱敏已关闭：写入专属日历将显示原始标题"
+                },
+            )
+        }
+    }
+
+    fun saveSafBackupTree(uri: Uri) = launchAction("已记住 SAF 加密备份目录（将自动滚动保留最近 5 份 .lhpenc）") {
+        val repo = requireRepository()
+        repo.saveSafBackupTree(uri)
+        refreshStage2Diagnostics(repo)
+    }
+
+    fun clearSafBackupTree() = launchAction("已清除默认 SAF 备份目录") {
+        val repo = requireRepository()
+        repo.clearSafBackupTree()
+        refreshStage2Diagnostics(repo)
+    }
+
+    fun exportLhpEncToUri(uri: Uri, password: CharArray) = launchSensitiveAction(password) { repo ->
+        repo.exportEncryptedLhpEncToUri(uri, password)
+        refreshStage2Diagnostics(repo)
+        transient.update {
+            it.copy(
+                backupReminderDismissed = true,
+                message = "本地 .lhpenc 加密备份导出成功（AES-256-GCM）",
+            )
+        }
+    }
+
+    fun exportLhpEncToSafTree(password: CharArray) = launchSensitiveAction(password) { repo ->
+        val fileName = repo.exportEncryptedLhpEncToSafTree(password)
+        refreshStage2Diagnostics(repo)
+        transient.update {
+            it.copy(
+                backupReminderDismissed = true,
+                message = "已一键落盘 $fileName（自动保留最近 5 份滚动加密包）",
+            )
+        }
+    }
+
+    fun restoreFromLhpEncUri(uri: Uri, password: CharArray) = launchSensitiveAction(password) { repo ->
+        val result = repo.restoreFromLhpEncUri(uri, password)
+        refreshCalibrationQuietly(repo)
+        refreshStage2Diagnostics(repo)
+        transient.update { it.copy(message = "已从本地加密备份恢复 · ${result.userMessage()}") }
+    }
+
+    /** Emergency recovery from `.lhpenc` when DB failed to open (called from DatabaseRecoveryScreen). */
+    fun recoverDatabaseFromLhpEnc(uri: Uri, password: CharArray) {
+        viewModelScope.launch {
+            transient.update { it.copy(loading = true, message = null) }
+            try {
+                val summary = app.recoverDatabaseFromLhpEnc(uri, password)
+                transient.update { it.copy(message = summary) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                transient.update { it.copy(message = userFacingMessage(error)) }
+            } finally {
+                password.fill('\u0000')
+                transient.update { it.copy(loading = false) }
+            }
+        }
+    }
+
+    fun refreshOriginOsDiagnostics() = launchQuietAction {
+        val repo = currentRepositoryOrNull() ?: return@launchQuietAction
+        refreshStage2Diagnostics(repo)
+    }
+
+    fun createBatteryOptimizationSettingsIntent(): Intent? =
+        currentRepositoryOrNull()?.createBatteryOptimizationSettingsIntent()
+
+    fun createAppDetailsSettingsIntent(): Intent? =
+        currentRepositoryOrNull()?.createAppDetailsSettingsIntent()
+
+    private suspend fun refreshCalibrationQuietly(repo: AppRepository) {
+        runCatching {
+            val report = withContext(Dispatchers.Default) {
+                repo.evaluateCalibration(today = LocalDate.now(), persistStats = true)
+            }
+            transient.update { it.copy(calibrationReport = report) }
+        }
+    }
+
+    private fun refreshStage2Diagnostics(repo: AppRepository) {
+        transient.update {
+            it.copy(
+                safBackupState = repo.readSafBackupState(),
+                calendarMaskSensitive = repo.isCalendarMaskSensitiveEnabled(),
+                originOsDiagnostics = repo.collectOriginOsDiagnostics(),
+            )
+        }
+    }
+    // endregion
+
     private fun launchQuietAction(action: suspend () -> Unit) {
         viewModelScope.launch {
             try {
@@ -1200,6 +1536,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val syncOutbox: List<SyncOutboxEntity> = emptyList(),
     )
 
+    private data class Stage2Data(
+        val constraints: List<ConstraintEntity> = emptyList(),
+        val healthRecordsV2: List<HealthRecordV2Entity> = emptyList(),
+        val dailyReviews: List<DailyReviewEntity> = emptyList(),
+        val calibrationStats: List<CalibrationStatEntity> = emptyList(),
+        val stepAnchors: List<StepAnchorEntity> = emptyList(),
+    )
+
     private data class RepositorySnapshot(
         val databaseState: DatabaseInitState<AppRepository>,
         val repository: AppRepository? = null,
@@ -1208,6 +1552,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val planning: PlanningData = PlanningData(),
         val commitment: CommitmentData = CommitmentData(),
         val busy: BusyData = BusyData(),
+        val stage2: Stage2Data = Stage2Data(),
     )
 }
 

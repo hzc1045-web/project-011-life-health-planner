@@ -77,6 +77,9 @@ class MainActivity : FragmentActivity() {
                         is AppStartupState.RecoveryRequired -> DatabaseRecoveryScreen(
                             failure = startup.failure,
                             onRetry = viewModel::retryDatabaseInit,
+                            loading = state.loading,
+                            message = state.message,
+                            onRecoverFromLhpEnc = viewModel::recoverDatabaseFromLhpEnc,
                         )
                         AppStartupState.Onboarding -> OnboardingScreen(
                             loading = state.loading,

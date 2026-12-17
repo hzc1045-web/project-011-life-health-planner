@@ -352,3 +352,79 @@ data class SyncOutboxEntity(
     val lastError: String = "",
     val updatedAt: Long = System.currentTimeMillis(),
 )
+
+// region Stage 2 Entities (health_records_v2, daily_reviews, calibration_stats, step_anchors)
+@Keep
+@Entity(
+    tableName = "health_records_v2",
+    indices = [
+        Index("kind"),
+        Index("logicalDate"),
+        Index("measurementGroupId"),
+        Index("verificationState"),
+        Index("observedEndAt"),
+        Index(value = ["kind", "logicalDate"]),
+    ],
+)
+data class HealthRecordV2Entity(
+    @PrimaryKey val id: String,
+    val kind: String,
+    val measurementGroupId: String? = null,
+    val rawValue: Double,
+    val rawUnit: String,
+    val canonicalValue: Double? = null,
+    val canonicalUnit: String = "",
+    val measurementContext: String = "unspecified",
+    val granularity: String = "INSTANT",
+    val logicalDate: String,
+    val observedStartAt: Long,
+    val observedEndAt: Long,
+    val recordedAt: Long,
+    val timezone: String,
+    val source: String,
+    val verificationState: String = "CONFIRMED",
+    val rawSourceExcerpt: String = "",
+)
+
+@Keep
+@Entity(
+    tableName = "daily_reviews",
+    indices = [Index("regimeTag"), Index("updatedAt")],
+)
+data class DailyReviewEntity(
+    @PrimaryKey val logicalDate: String,
+    val overallEnergy: String? = null,
+    val regimeTag: String = "NORMAL",
+    val note: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Keep
+@Entity(
+    tableName = "calibration_stats",
+    indices = [Index("statType")],
+)
+data class CalibrationStatEntity(
+    @PrimaryKey val statKey: String,
+    val statType: String,
+    val posteriorValue: Double,
+    val effectiveSampleSize: Double,
+    val censoredCount: Int = 0,
+    val lastComputedAt: Long = System.currentTimeMillis(),
+    val isUserReset: Boolean = false,
+)
+
+@Keep
+@Entity(tableName = "step_anchors")
+data class StepAnchorEntity(
+    @PrimaryKey val logicalDate: String,
+    val bootCount: Int,
+    val baselineCounter: Long,
+    val accumulatedBeforeReboot: Long,
+    val lastCounter: Long,
+    val firstObservedAt: Long,
+    val lastObservedAt: Long,
+    val coverageStatus: String,
+)
+// endregion

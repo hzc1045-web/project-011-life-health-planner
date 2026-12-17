@@ -120,6 +120,7 @@ class RoomOutboxStoragePort(
 
 class CalendarManagerSyncPort(
     private val calendar: CalendarManager,
+    private val maskSensitiveProvider: () -> Boolean = { true },
 ) : CalendarSyncPort {
     override fun hasReadPermission(): Boolean = calendar.hasReadPermission()
 
@@ -131,7 +132,7 @@ class CalendarManagerSyncPort(
         fallbackCalendarAlarmMinutes: Int?,
     ): CalendarLinkEntity? = calendar.upsertPlanItemIdempotent(
         item = item,
-        maskSensitive = maskSensitive,
+        maskSensitive = maskSensitive && maskSensitiveProvider(),
         fallbackCalendarAlarmMinutes = fallbackCalendarAlarmMinutes,
     )
 

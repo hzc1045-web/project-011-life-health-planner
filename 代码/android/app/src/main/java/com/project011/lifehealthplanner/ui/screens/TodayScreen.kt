@@ -50,11 +50,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.project011.lifehealthplanner.backup.SafBackupPolicy
 import com.project011.lifehealthplanner.calendar.CalendarReadStatus
 import com.project011.lifehealthplanner.data.TodayReplanPreview
 import com.project011.lifehealthplanner.data.command.PlanItemStatus
 import com.project011.lifehealthplanner.data.local.AdHocBusyBlockEntity
 import com.project011.lifehealthplanner.data.local.PlanItemEntity
+import com.project011.lifehealthplanner.domain.calibration.DailyRegimeTag
 import com.project011.lifehealthplanner.domain.planner.PlanOption
 import com.project011.lifehealthplanner.domain.planner.PlanningOutcome
 import com.project011.lifehealthplanner.domain.planner.ScheduleDiffKind
@@ -93,6 +95,11 @@ data class TodayScreenActions(
     val onOpenExactAlarmSettings: () -> Unit,
     val onSetCalendarFallback: (Boolean) -> Unit,
     val onRetryOutbox: () -> Unit,
+    val onSaveDailyReview: (LocalDate, String?, String, String) -> Unit = { _, _, _, _ -> },
+    val onMarkAnomalyPeriod: (LocalDate, LocalDate, String) -> Unit = { _, _, _ -> },
+    val onDismissAnomalyPrompt: () -> Unit = {},
+    val onOpenBackupSettings: () -> Unit = {},
+    val onDismissBackupReminder: () -> Unit = {},
 )
 
 @Composable
@@ -151,6 +158,65 @@ fun TodayScreen(
         }
         item(key = "status-strip") {
             StatusStrip(state = state, actions = actions)
+        }
+        // F9: 14-day gentle encrypted backup reminder when unbacked-up writes exist
+        val safState = state.safBackupState
+        val showBackupBanner = !state.backupReminderDismissed && safState != null &&
+            SafBackupPolicy.shouldShowBackupReminder(
+                lastBackupAtMs = safState.lastBackupAtMs,
+                lastDataWriteAtMs = safState.lastDataWriteAtMs,
+                firstDataWriteAtMs = safState.firstDataWriteAtMs,
+                nowMs = System.currentTimeMillis(),
+            )
+        if (showBackupBanner) {
+            item(key = "f9-backup-reminder") {
+                val days = SafBackupPolicy.daysSinceLastBackup(
+                    safState!!.lastBackupAtMs,
+                    System.currentTimeMillis(),
+                )
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    shape = MaterialTheme.shapes.medium,
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = if (days != null) {
+                                    "已 $days 天未导出加密备份"
+                                } else {
+                                    "已使用超 14 天，尚未导出加密备份"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "本地库未开启系统云备份，建议前往设置 1 键存至 .lhpenc 文件夹防换机丢失。",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        TextButton(onClick = actions.onOpenBackupSettings) { Text("去备份") }
+                        IconButton(onClick = actions.onDismissBackupReminder) {
+                            Icon(Icons.Default.Close, contentDescription = "稍后提醒")
+                        }
+                    }
+                }
+            }
+        }
+        // F5: automatic 5-day anomaly period gentle prompt
+        val anomaly = state.calibrationReport?.anomalyPeriodPrompt
+        if (anomaly != null && !state.anomalyPromptDismissed) {
+            item(key = "f5-anomaly-prompt") {
+                AnomalyPeriodCard(
+                    prompt = anomaly,
+                    onIsolate = { tag -> actions.onMarkAnomalyPeriod(anomaly.startDate, anomaly.endDate, tag) },
+                    onDismiss = actions.onDismissAnomalyPrompt,
+                )
+            }
         }
         state.lastReplanUndoOperationId?.let { operationId ->
             item(key = "undo-last-replan") {
@@ -217,6 +283,19 @@ fun TodayScreen(
                 TodayTimelineItem(item = item, actions = actions)
                 HorizontalDivider()
             }
+        }
+        // Stage 2: Evening 30-second micro-review card (nullable energy + abnormal regime tag + rest-day mode)
+        item(key = "evening-micro-review") {
+            val todayReview = state.dailyReviews.firstOrNull { it.logicalDate == today.toString() }
+            EveningMicroReviewCard(
+                logicalDate = today,
+                initialEnergy = todayReview?.overallEnergy,
+                initialRegimeTag = todayReview?.regimeTag ?: DailyRegimeTag.NORMAL,
+                initialNote = todayReview?.note.orEmpty(),
+                onSave = { energy, regime, note ->
+                    actions.onSaveDailyReview(today, energy, regime, note)
+                },
+            )
         }
     }
 }

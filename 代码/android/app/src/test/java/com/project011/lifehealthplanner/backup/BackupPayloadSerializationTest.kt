@@ -3,6 +3,8 @@ package com.project011.lifehealthplanner.backup
 import androidx.annotation.Keep
 import com.google.gson.Gson
 import com.google.gson.JsonParser
+import com.project011.lifehealthplanner.backup.BackupPayloadV2
+import com.project011.lifehealthplanner.backup.LhpEncFileEnvelope
 import com.project011.lifehealthplanner.data.BackupPayload
 import com.project011.lifehealthplanner.data.BackupV1Compatibility
 import com.project011.lifehealthplanner.data.local.ActionReceiptEntity
@@ -10,17 +12,21 @@ import com.project011.lifehealthplanner.data.local.AdHocBusyBlockEntity
 import com.project011.lifehealthplanner.data.local.AiConsentReceiptEntity
 import com.project011.lifehealthplanner.data.local.BackupManifestEntity
 import com.project011.lifehealthplanner.data.local.CalendarLinkEntity
+import com.project011.lifehealthplanner.data.local.CalibrationStatEntity
 import com.project011.lifehealthplanner.data.local.CheckInEntity
 import com.project011.lifehealthplanner.data.local.CommitmentEntity
 import com.project011.lifehealthplanner.data.local.CompletionLedgerEntity
 import com.project011.lifehealthplanner.data.local.ConstraintEntity
+import com.project011.lifehealthplanner.data.local.DailyReviewEntity
 import com.project011.lifehealthplanner.data.local.HealthRecordEntity
+import com.project011.lifehealthplanner.data.local.HealthRecordV2Entity
 import com.project011.lifehealthplanner.data.local.LifeGoalEntity
 import com.project011.lifehealthplanner.data.local.MedicationEntity
 import com.project011.lifehealthplanner.data.local.PlanEntity
 import com.project011.lifehealthplanner.data.local.PlanItemEntity
 import com.project011.lifehealthplanner.data.local.RiskAlertEntity
 import com.project011.lifehealthplanner.data.local.RoutineBusyTemplateEntity
+import com.project011.lifehealthplanner.data.local.StepAnchorEntity
 import com.project011.lifehealthplanner.data.local.SyncOutboxEntity
 import com.project011.lifehealthplanner.data.local.UserProfileEntity
 import java.io.DataInputStream
@@ -149,9 +155,11 @@ class BackupPayloadSerializationTest {
     }
 
     @Test
-    fun backupPayloadAndAllEighteenEntitiesHaveKeepAnnotation() {
+    fun backupPayloadAndAllTwentyTwoEntitiesHaveKeepAnnotation() {
         val protectedClasses = listOf(
             BackupPayload::class.java,
+            BackupPayloadV2::class.java,
+            LhpEncFileEnvelope::class.java,
             UserProfileEntity::class.java,
             HealthRecordEntity::class.java,
             MedicationEntity::class.java,
@@ -170,8 +178,12 @@ class BackupPayloadSerializationTest {
             AdHocBusyBlockEntity::class.java,
             ActionReceiptEntity::class.java,
             SyncOutboxEntity::class.java,
+            HealthRecordV2Entity::class.java,
+            DailyReviewEntity::class.java,
+            CalibrationStatEntity::class.java,
+            StepAnchorEntity::class.java,
         )
-        assertEquals(19, protectedClasses.size)
+        assertEquals(25, protectedClasses.size)
 
         protectedClasses.forEach { clazz ->
             assertTrue(

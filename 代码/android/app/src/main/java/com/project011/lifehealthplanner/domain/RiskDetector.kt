@@ -1,6 +1,11 @@
 package com.project011.lifehealthplanner.domain
 
 import com.project011.lifehealthplanner.data.local.HealthRecordEntity
+import com.project011.lifehealthplanner.domain.health.HealthMeasurement
+import com.project011.lifehealthplanner.domain.health.HealthMeasurementContext
+import com.project011.lifehealthplanner.domain.health.HealthMetricKind
+import com.project011.lifehealthplanner.domain.health.HealthNormalizationPolicy
+import com.project011.lifehealthplanner.domain.health.HealthVerificationState
 import java.time.Duration
 import java.time.Instant
 
@@ -36,14 +41,13 @@ object RiskDetector {
     }
 
     /**
-     * Combines the free-text focus/profile with recent manually entered or
-     * Health Connect metrics. This is a conservative safety gate, not a
-     * diagnosis engine: only clearly extreme values are marked urgent.
+     * Combines free-text focus/profile with trustworthy `health_records_v2` measurements
+     * (unit-normalized, context-aware for X2 exercise heart rate & mmol/L vs mg/dL glucose).
      */
-    fun assessForPlanning(
+    fun assessForPlanningV2(
         focus: String,
         profileText: String,
-        healthRecords: Iterable<HealthRecordEntity> = emptyList(),
+        healthRecordsV2: Iterable<HealthMeasurement> = emptyList(),
         now: Instant = Instant.now(),
     ): PlanningRiskAssessment {
         val textRisk = detect("$focus\n$profileText")
@@ -54,80 +58,83 @@ object RiskDetector {
             )
         }
 
-        val metricAssessment = assessRecentMetrics(healthRecords, now)
+        val metricAssessment = HealthNormalizationPolicy.assessRecentV2Metrics(healthRecordsV2, now)
         if (metricAssessment.level == RiskLevel.URGENT) return metricAssessment
         return if (metricAssessment.level == RiskLevel.CAUTION || textRisk == RiskLevel.CAUTION) {
-            PlanningRiskAssessment(RiskLevel.CAUTION, "近期健康信息提示需要谨慎安排")
+            PlanningRiskAssessment(
+                RiskLevel.CAUTION,
+                metricAssessment.message.ifBlank { "近期健康信息提示需要谨慎安排" },
+            )
         } else {
             PlanningRiskAssessment(RiskLevel.NORMAL)
         }
     }
 
+    /**
+     * Combines the free-text focus/profile with recent manually entered or
+     * Health Connect metrics. Delegates metric normalization through [HealthNormalizationPolicy]
+     * so unit conversions (mmol/L vs mg/dL) and context-aware heart rate rules apply uniformly.
+     */
+    fun assessForPlanning(
+        focus: String,
+        profileText: String,
+        healthRecords: Iterable<HealthRecordEntity> = emptyList(),
+        now: Instant = Instant.now(),
+    ): PlanningRiskAssessment {
+        val v2Measurements = healthRecords.map { legacyToMeasurement(it) }
+        return assessForPlanningV2(
+            focus = focus,
+            profileText = profileText,
+            healthRecordsV2 = v2Measurements,
+            now = now,
+        )
+    }
+
     fun detectHealthRecords(
         healthRecords: Iterable<HealthRecordEntity>,
         now: Instant = Instant.now(),
-    ): RiskLevel = assessRecentMetrics(healthRecords, now).level
+    ): RiskLevel = HealthNormalizationPolicy
+        .assessRecentV2Metrics(healthRecords.map { legacyToMeasurement(it) }, now)
+        .level
 
-    private fun assessRecentMetrics(
-        healthRecords: Iterable<HealthRecordEntity>,
-        now: Instant,
-    ): PlanningRiskAssessment {
-        val cutoff = now.minus(RECENT_METRIC_WINDOW)
-        val recent = healthRecords.filter { record ->
-            record.observedAt in cutoff.toEpochMilli()..now.toEpochMilli() && record.value.isFinite()
-        }
-        recent.forEach { record ->
-            val level = metricRisk(record.kind, record.value)
-            if (level == RiskLevel.URGENT) {
-                return PlanningRiskAssessment(
-                    RiskLevel.URGENT,
-                    "近期${metricLabel(record.kind)}指标异常，已暂停普通计划并建议尽快就医",
-                )
-            }
-        }
-        if (recent.any { metricRisk(it.kind, it.value) == RiskLevel.CAUTION }) {
-            return PlanningRiskAssessment(RiskLevel.CAUTION, "近期健康指标需要留意")
-        }
-        return PlanningRiskAssessment(RiskLevel.NORMAL)
-    }
+    fun detectHealthMeasurements(
+        measurements: Iterable<HealthMeasurement>,
+        now: Instant = Instant.now(),
+    ): RiskLevel = HealthNormalizationPolicy.assessRecentV2Metrics(measurements, now).level
 
-    private fun metricRisk(kind: String, value: Double): RiskLevel = when (kind.lowercase()) {
-        "oxygen_saturation", "spo2", "blood_oxygen" -> when {
-            value < 90.0 -> RiskLevel.URGENT
-            value < 94.0 -> RiskLevel.CAUTION
-            else -> RiskLevel.NORMAL
-        }
-        "heart_rate", "resting_heart_rate" -> when {
-            value >= 180.0 || value <= 35.0 -> RiskLevel.URGENT
-            value >= 120.0 || value <= 45.0 -> RiskLevel.CAUTION
-            else -> RiskLevel.NORMAL
-        }
-        "blood_pressure_systolic", "systolic_bp" -> when {
-            value >= 180.0 || value <= 80.0 -> RiskLevel.URGENT
-            value >= 140.0 || value <= 90.0 -> RiskLevel.CAUTION
-            else -> RiskLevel.NORMAL
-        }
-        "blood_pressure_diastolic", "diastolic_bp" -> when {
-            value >= 120.0 || value <= 40.0 -> RiskLevel.URGENT
-            value >= 90.0 || value <= 60.0 -> RiskLevel.CAUTION
-            else -> RiskLevel.NORMAL
-        }
-        "blood_glucose", "glucose", "blood_sugar" -> when {
-            value >= 300.0 || value <= 50.0 -> RiskLevel.URGENT
-            value >= 200.0 || value <= 70.0 -> RiskLevel.CAUTION
-            else -> RiskLevel.NORMAL
-        }
-        else -> RiskLevel.NORMAL
-    }
-
-    private fun metricLabel(kind: String): String = when (kind.lowercase()) {
-        "oxygen_saturation", "spo2", "blood_oxygen" -> "血氧"
-        "heart_rate" -> "心率"
-        "resting_heart_rate" -> "静息心率"
-        "blood_pressure_systolic", "systolic_bp" -> "收缩压"
-        "blood_pressure_diastolic", "diastolic_bp" -> "舒张压"
-        "blood_glucose", "glucose", "blood_sugar" -> "血糖"
-        else -> "健康"
+    private fun legacyToMeasurement(record: HealthRecordEntity): HealthMeasurement {
+        val normalized = HealthNormalizationPolicy.normalize(
+            rawKind = record.kind,
+            rawValue = record.value,
+            rawUnit = record.unit,
+            measurementContext = if (HealthMetricKind.normalizeKind(record.kind) == HealthMetricKind.RESTING_HEART_RATE) {
+                HealthMeasurementContext.RESTING
+            } else {
+                HealthMeasurementContext.UNSPECIFIED
+            },
+            observedAtMs = record.observedAt,
+            forceConfirmedOutlier = true,
+        )
+        return HealthMeasurement(
+            id = record.id,
+            kind = normalized.kind,
+            rawValue = record.value,
+            rawUnit = record.unit,
+            canonicalValue = normalized.canonicalValue,
+            canonicalUnit = normalized.canonicalUnit,
+            measurementContext = normalized.measurementContext,
+            logicalDate = HealthNormalizationPolicy.logicalDateOf(record.observedAt),
+            observedStartAt = record.observedAt,
+            observedEndAt = record.observedAt,
+            recordedAt = record.observedAt,
+            timezone = "Asia/Shanghai",
+            source = record.source,
+            verificationState = if (normalized.canonicalValue == null) {
+                HealthVerificationState.PENDING_UNIT
+            } else {
+                HealthVerificationState.CONFIRMED
+            },
+        )
     }
 
     private val RECENT_METRIC_WINDOW: Duration = Duration.ofHours(48)

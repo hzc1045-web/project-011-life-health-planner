@@ -10,12 +10,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Insights
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.CircularProgressIndicator
@@ -50,10 +49,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.project011.lifehealthplanner.ui.screens.AiScreen
 import com.project011.lifehealthplanner.ui.screens.GoalsScreen
 import com.project011.lifehealthplanner.ui.screens.HealthScreen
-import com.project011.lifehealthplanner.ui.screens.PlanScreen
+import com.project011.lifehealthplanner.ui.screens.ReviewCalibrationScreen
 import com.project011.lifehealthplanner.ui.screens.SettingsScreen
 import com.project011.lifehealthplanner.ui.screens.TodayScreen
 import com.project011.lifehealthplanner.ui.screens.TodayScreenActions
@@ -62,10 +60,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 private enum class Destination(val label: String, val icon: ImageVector) {
     TODAY("今日", Icons.Default.Home),
-    PLAN("计划", Icons.Default.CalendarMonth),
     GOALS("承诺", Icons.Default.Flag),
     HEALTH("健康", Icons.Default.FavoriteBorder),
-    AI("AI", Icons.Default.AutoAwesome),
+    REVIEW("校准", Icons.Default.Insights),
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -91,6 +88,7 @@ fun LifeHealthApp(
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.refreshHealthConnectStatus()
                 viewModel.refreshReminderMode()
+                viewModel.refreshOriginOsDiagnostics()
                 viewModel.runStartupHousekeeping()
             }
         }
@@ -183,7 +181,24 @@ fun LifeHealthApp(
             },
             onSetCalendarFallback = viewModel::setCalendarFallbackPreferred,
             onRetryOutbox = viewModel::retryOutboxReconciliation,
+            onSaveDailyReview = viewModel::saveDailyMicroReview,
+            onMarkAnomalyPeriod = viewModel::markAnomalyPeriod,
+            onDismissAnomalyPrompt = viewModel::dismissAnomalyPrompt,
+            onOpenBackupSettings = { showSettings = true },
+            onDismissBackupReminder = viewModel::dismissBackupReminder,
         )
+    }
+
+    if (showSettings) {
+        Box(Modifier.fillMaxSize()) {
+            SettingsScreen(state = state, viewModel = viewModel, onDismiss = { showSettings = false })
+            SnackbarHost(
+                hostState = messageSnackbar,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp),
+            )
+            if (state.loading) CircularProgressIndicator(Modifier.align(Alignment.Center))
+        }
+        return
     }
 
     Scaffold(
@@ -226,21 +241,12 @@ fun LifeHealthApp(
         Box(Modifier.fillMaxSize()) {
             when (destination) {
                 Destination.TODAY -> TodayScreen(state, todayActions, padding)
-                Destination.PLAN -> PlanScreen(state, viewModel, padding)
                 Destination.GOALS -> GoalsScreen(state, viewModel, padding)
                 Destination.HEALTH -> HealthScreen(state, viewModel, padding)
-                Destination.AI -> AiScreen(
-                    state,
-                    viewModel::sendChat,
-                    viewModel::refreshCompanionStatus,
-                    padding,
-                )
+                Destination.REVIEW -> ReviewCalibrationScreen(state, viewModel, padding)
             }
             if (state.loading) CircularProgressIndicator(Modifier.align(Alignment.Center))
         }
-    }
-    if (showSettings) {
-        SettingsScreen(state, viewModel, onDismiss = { showSettings = false })
     }
 }
 

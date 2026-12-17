@@ -59,6 +59,9 @@ interface AppDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun saveMedications(medications: List<MedicationEntity>)
+
+    @Query("DELETE FROM medications WHERE id = :medicationId")
+    suspend fun deleteMedicationById(medicationId: String)
     // endregion
 
     // region Life Goals (FK parent of commitments -> REPLACE strictly forbidden)
@@ -94,11 +97,20 @@ interface AppDao {
     // endregion
 
     // region Constraints
+    @Query("SELECT * FROM constraints ORDER BY isHard DESC, createdAt DESC")
+    fun observeConstraints(): Flow<List<ConstraintEntity>>
+
     @Query("SELECT * FROM constraints ORDER BY createdAt")
     suspend fun getConstraints(): List<ConstraintEntity>
 
+    @Upsert
+    suspend fun upsertConstraint(constraint: ConstraintEntity)
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun saveConstraints(constraints: List<ConstraintEntity>)
+
+    @Query("DELETE FROM constraints WHERE id = :constraintId")
+    suspend fun deleteConstraintById(constraintId: String)
     // endregion
 
     // region Plans (FK parent of plan_items -> REPLACE strictly forbidden)
@@ -497,7 +509,108 @@ interface AppDao {
     suspend fun saveBackupManifests(manifests: List<BackupManifestEntity>)
     // endregion
 
+    // region Stage 2: Health Records V2
+    @Query("SELECT * FROM health_records_v2 WHERE verificationState != 'SUPERSEDED' ORDER BY logicalDate DESC, observedEndAt DESC")
+    fun observeActiveHealthRecordsV2(): Flow<List<HealthRecordV2Entity>>
+
+    @Query("SELECT * FROM health_records_v2 ORDER BY logicalDate DESC, observedEndAt DESC")
+    suspend fun getAllHealthRecordsV2(): List<HealthRecordV2Entity>
+
+    @Query("SELECT * FROM health_records_v2 WHERE verificationState != 'SUPERSEDED' ORDER BY logicalDate DESC, observedEndAt DESC")
+    suspend fun getActiveHealthRecordsV2(): List<HealthRecordV2Entity>
+
+    @Query("SELECT * FROM health_records_v2 WHERE id = :id LIMIT 1")
+    suspend fun getHealthRecordV2ById(id: String): HealthRecordV2Entity?
+
+    @Query("SELECT * FROM health_records_v2 WHERE logicalDate = :logicalDate AND verificationState != 'SUPERSEDED' ORDER BY observedEndAt DESC")
+    suspend fun getHealthRecordsV2ForDate(logicalDate: String): List<HealthRecordV2Entity>
+
+    @Upsert
+    suspend fun upsertHealthRecordV2(record: HealthRecordV2Entity)
+
+    @Upsert
+    suspend fun upsertHealthRecordsV2(records: List<HealthRecordV2Entity>)
+
+    @Query("UPDATE health_records_v2 SET verificationState = 'SUPERSEDED' WHERE id IN (:ids)")
+    suspend fun markHealthRecordsV2Superseded(ids: List<String>)
+
+    @Query("DELETE FROM health_records_v2 WHERE id = :id")
+    suspend fun deleteHealthRecordV2ById(id: String)
+
+    @Query("DELETE FROM health_records_v2 WHERE measurementGroupId = :groupId")
+    suspend fun deleteHealthRecordsV2ByGroupId(groupId: String)
+    // endregion
+
+    // region Stage 2: Daily Reviews
+    @Query("SELECT * FROM daily_reviews ORDER BY logicalDate DESC")
+    fun observeDailyReviews(): Flow<List<DailyReviewEntity>>
+
+    @Query("SELECT * FROM daily_reviews ORDER BY logicalDate DESC")
+    suspend fun getDailyReviews(): List<DailyReviewEntity>
+
+    @Query("SELECT * FROM daily_reviews WHERE logicalDate = :logicalDate LIMIT 1")
+    suspend fun getDailyReviewByDate(logicalDate: String): DailyReviewEntity?
+
+    @Upsert
+    suspend fun upsertDailyReview(review: DailyReviewEntity)
+
+    @Upsert
+    suspend fun upsertDailyReviews(reviews: List<DailyReviewEntity>)
+    // endregion
+
+    // region Stage 2: Calibration Stats
+    @Query("SELECT * FROM calibration_stats ORDER BY statKey")
+    fun observeCalibrationStats(): Flow<List<CalibrationStatEntity>>
+
+    @Query("SELECT * FROM calibration_stats ORDER BY statKey")
+    suspend fun getCalibrationStats(): List<CalibrationStatEntity>
+
+    @Query("SELECT * FROM calibration_stats WHERE statKey = :statKey LIMIT 1")
+    suspend fun getCalibrationStatByKey(statKey: String): CalibrationStatEntity?
+
+    @Upsert
+    suspend fun upsertCalibrationStat(stat: CalibrationStatEntity)
+
+    @Upsert
+    suspend fun upsertCalibrationStats(stats: List<CalibrationStatEntity>)
+
+    @Query("DELETE FROM calibration_stats WHERE statKey = :statKey")
+    suspend fun deleteCalibrationStatByKey(statKey: String)
+    // endregion
+
+    // region Stage 2: Step Anchors
+    @Query("SELECT * FROM step_anchors ORDER BY logicalDate DESC")
+    fun observeStepAnchors(): Flow<List<StepAnchorEntity>>
+
+    @Query("SELECT * FROM step_anchors ORDER BY logicalDate DESC")
+    suspend fun getStepAnchors(): List<StepAnchorEntity>
+
+    @Query("SELECT * FROM step_anchors WHERE logicalDate = :logicalDate LIMIT 1")
+    suspend fun getStepAnchorByDate(logicalDate: String): StepAnchorEntity?
+
+    @Query("SELECT * FROM step_anchors WHERE logicalDate < :logicalDate ORDER BY logicalDate DESC LIMIT 1")
+    suspend fun getLatestStepAnchorBefore(logicalDate: String): StepAnchorEntity?
+
+    @Upsert
+    suspend fun upsertStepAnchor(anchor: StepAnchorEntity)
+
+    @Upsert
+    suspend fun upsertStepAnchors(anchors: List<StepAnchorEntity>)
+    // endregion
+
     // region Restore Cleanup (child tables first, then parent tables)
+    @Query("DELETE FROM step_anchors")
+    suspend fun clearStepAnchors()
+
+    @Query("DELETE FROM calibration_stats")
+    suspend fun clearCalibrationStats()
+
+    @Query("DELETE FROM daily_reviews")
+    suspend fun clearDailyReviews()
+
+    @Query("DELETE FROM health_records_v2")
+    suspend fun clearHealthRecordsV2()
+
     @Query("DELETE FROM sync_outbox")
     suspend fun clearSyncOutbox()
 

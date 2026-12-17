@@ -5,7 +5,11 @@
 -keepclassmembers @androidx.annotation.Keep class * { *; }
 -keep class com.project011.lifehealthplanner.data.BackupPayload { *; }
 -keep class com.project011.lifehealthplanner.data.BackupV1Compatibility { *; }
+-keep class com.project011.lifehealthplanner.backup.** { *; }
 -keep class com.project011.lifehealthplanner.data.local.**Entity { *; }
 -keep class com.project011.lifehealthplanner.data.remote.** { *; }
 -keep class * extends com.google.gson.reflect.TypeToken
 -keepclasseswithmembers class * { @com.google.gson.annotations.SerializedName <fields>; }
+-keep,includedescriptorclasses class com.project011.lifehealthplanner.backup.**$$serializer { *; }
+-keepclassmembers class com.project011.lifehealthplanner.backup.** { *** Companion; }
+-keepclasseswithmembers class com.project011.lifehealthplanner.backup.**$Companion { kotlinx.serialization.KSerializer serializer(...); }

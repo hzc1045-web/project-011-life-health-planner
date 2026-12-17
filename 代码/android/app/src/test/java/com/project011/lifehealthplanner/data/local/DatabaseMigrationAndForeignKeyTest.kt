@@ -689,6 +689,170 @@ class DatabaseMigrationAndForeignKeyTest {
         )
     }
 
+    @Test
+    fun migration2To3PreservesLegacyHealthNormalizesV2MatchesSchema3AndExcludesStage3() {
+        val ts = 1_760_000_000_000L
+        openV1DatabaseFromSchema().use { conn ->
+            seedAllTwelveV1Tables(conn, ts = ts, planCreatedAt = ts - 3_600_000L)
+            runMigration1To2(conn)
+            // Verify Stage 2 migration 2 -> 3 builds all 4 Stage 2 tables, losslessly migrates
+            // health_records -> health_records_v2 with unit normalization, and keeps Stage 3 excluded.
+            exec(
+                conn,
+                "INSERT INTO health_records (id, kind, value, unit, observedAt, source) VALUES " +
+                    "('hr-mgdl', 'blood_glucose', 99.0, 'mg/dL', $ts, 'manual'), " +
+                    "('hr-nounit', 'blood_glucose', 5.5, '', $ts, 'manual'), " +
+                    "('hr-jin', 'weight', 130.0, '斤', $ts, 'manual'), " +
+                    "('hr-rhr', 'resting_heart_rate', 58.0, 'bpm', $ts, 'manual:iqoo_watch_gt_e2b')",
+            )
+            runMigration2To3(conn)
+            assertNoForeignKeyViolations(conn)
+
+            val v3Tables = queryStringSet(conn, "SELECT name FROM sqlite_master WHERE type = 'table'")
+            listOf("health_records_v2", "daily_reviews", "calibration_stats", "step_anchors").forEach { expected ->
+                assertTrue("Stage 2 table must exist after MIGRATION_2_3: $expected", expected in v3Tables)
+            }
+            // Stage 3 tables must STILL NOT exist in Stage 2 schema v3.
+            listOf("user_memories", "chat_sessions", "chat_messages").forEach { forbidden ->
+                assertFalse("Stage 3 table must not exist in Stage 2: $forbidden", forbidden in v3Tables)
+            }
+
+            // Legacy health_records table stays intact while health_records_v2 has normalized copies.
+            assertEquals(5, queryInt(conn, "SELECT COUNT(*) FROM health_records"))
+            assertEquals(5, queryInt(conn, "SELECT COUNT(*) FROM health_records_v2"))
+            conn.createStatement().use { stmt ->
+                stmt.executeQuery(
+                    "SELECT canonicalValue, canonicalUnit, verificationState FROM health_records_v2 WHERE id = 'hr-mgdl'",
+                ).use { rs ->
+                    assertTrue(rs.next())
+                    assertEquals(99.0 / 18.0182, rs.getDouble("canonicalValue"), 0.01)
+                    assertEquals("mmol/L", rs.getString("canonicalUnit"))
+                    assertEquals("CONFIRMED", rs.getString("verificationState"))
+                }
+                stmt.executeQuery(
+                    "SELECT canonicalValue, verificationState FROM health_records_v2 WHERE id = 'hr-nounit'",
+                ).use { rs ->
+                    assertTrue(rs.next())
+                    assertNull("Missing unit must migrate with NULL canonicalValue", rs.getObject("canonicalValue"))
+                    assertEquals("PENDING_UNIT", rs.getString("verificationState"))
+                }
+                stmt.executeQuery(
+                    "SELECT canonicalValue, canonicalUnit FROM health_records_v2 WHERE id = 'hr-jin'",
+                ).use { rs ->
+                    assertTrue(rs.next())
+                    assertEquals(65.0, rs.getDouble("canonicalValue"), 0.01)
+                    assertEquals("kg", rs.getString("canonicalUnit"))
+                }
+                stmt.executeQuery(
+                    "SELECT measurementContext, granularity FROM health_records_v2 WHERE id = 'hr-rhr'",
+                ).use { rs ->
+                    assertTrue(rs.next())
+                    assertEquals("resting", rs.getString("measurementContext"))
+                    assertEquals("DAILY_TOTAL", rs.getString("granularity"))
+                }
+            }
+
+            assertEntityMatchesMigratedTable(
+                conn = conn,
+                tableName = "health_records_v2",
+                entityClass = HealthRecordV2Entity::class.java,
+                nullableColumns = setOf("measurementGroupId", "canonicalValue"),
+                expectedIndices = setOf(
+                    "index_health_records_v2_kind",
+                    "index_health_records_v2_logicalDate",
+                    "index_health_records_v2_measurementGroupId",
+                    "index_health_records_v2_verificationState",
+                    "index_health_records_v2_observedEndAt",
+                    "index_health_records_v2_kind_logicalDate",
+                ),
+                expectedForeignKeys = emptySet(),
+            )
+            assertEntityMatchesMigratedTable(
+                conn = conn,
+                tableName = "daily_reviews",
+                entityClass = DailyReviewEntity::class.java,
+                nullableColumns = setOf("overallEnergy"),
+                expectedIndices = setOf(
+                    "index_daily_reviews_regimeTag",
+                    "index_daily_reviews_updatedAt",
+                ),
+                expectedForeignKeys = emptySet(),
+            )
+            assertEntityMatchesMigratedTable(
+                conn = conn,
+                tableName = "calibration_stats",
+                entityClass = CalibrationStatEntity::class.java,
+                nullableColumns = emptySet(),
+                expectedIndices = setOf("index_calibration_stats_statType"),
+                expectedForeignKeys = emptySet(),
+            )
+            assertEntityMatchesMigratedTable(
+                conn = conn,
+                tableName = "step_anchors",
+                entityClass = StepAnchorEntity::class.java,
+                nullableColumns = emptySet(),
+                expectedIndices = emptySet(),
+                expectedForeignKeys = emptySet(),
+            )
+
+            // Verify Room-exported 3.json matches every single table in the migrated v1->v2->v3 DB!
+            val schema3File = locateSourceFile(
+                "代码/android/app/schemas/com.project011.lifehealthplanner.data.local.AppDatabase/3.json",
+            )
+            val schema3Tables = JsonParser.parseString(schema3File.readText(Charsets.UTF_8))
+                .asJsonObject
+                .getAsJsonObject("database")
+                .getAsJsonArray("entities")
+                .map { it.asJsonObject.get("tableName").asString }
+                .toSet()
+            assertEquals(22, schema3Tables.size)
+            schema3Tables.forEach { tbl ->
+                assertTrue("Table '$tbl' in Room 3.json missing from migrated DB", tbl in v3Tables)
+            }
+        }
+    }
+
+    @Test
+    fun backupBeforeV3MigrationCreatesImmutableV2ColdSnapshotIdempotently() {
+        val tempDir = Files.createTempDirectory("lhp-v2-backup-test").toFile()
+        try {
+            val dbFile = File(tempDir, AppDatabase.DATABASE_NAME)
+            val v2Backup = DatabaseMigrationBackup.defaultV2BackupFile(dbFile)
+            val v2Bytes = "encrypted-v2-db-payload".toByteArray(Charsets.UTF_8)
+            dbFile.writeBytes(v2Bytes)
+
+            // Skips when recorded schema < 2 or already >= 3
+            assertFalse(DatabaseMigrationBackup.backupBeforeV3MigrationIfNeeded(dbFile, v2Backup, recordedSchemaVersion = 1))
+            assertFalse(DatabaseMigrationBackup.backupBeforeV3MigrationIfNeeded(dbFile, v2Backup, recordedSchemaVersion = 3))
+            assertFalse(v2Backup.exists())
+
+            // Creates immutable .v2.bak when upgrading 2 -> 3
+            assertTrue(DatabaseMigrationBackup.backupBeforeV3MigrationIfNeeded(dbFile, v2Backup, recordedSchemaVersion = 2))
+            assertEquals(DatabaseMigrationBackup.V2_BACKUP_FILE_NAME, v2Backup.name)
+            assertArrayEquals(v2Bytes, v2Backup.readBytes())
+
+            // Idempotent on second call
+            assertFalse(DatabaseMigrationBackup.backupBeforeV3MigrationIfNeeded(dbFile, v2Backup, recordedSchemaVersion = 2))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    private fun runMigration2To3(conn: Connection) {
+        conn.autoCommit = false
+        try {
+            DatabaseMigrations.MIGRATION_2_3_STATEMENTS.forEach { sql ->
+                exec(conn, sql)
+            }
+            conn.commit()
+        } catch (error: Throwable) {
+            runCatching { conn.rollback() }
+            throw error
+        } finally {
+            conn.autoCommit = true
+        }
+    }
+
     private fun runMigration1To2(conn: Connection) {
         conn.autoCommit = false
         try {

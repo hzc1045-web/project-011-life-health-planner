@@ -26,8 +26,12 @@ import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
         AdHocBusyBlockEntity::class,
         ActionReceiptEntity::class,
         SyncOutboxEntity::class,
+        HealthRecordV2Entity::class,
+        DailyReviewEntity::class,
+        CalibrationStatEntity::class,
+        StepAnchorEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = true,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -58,15 +62,21 @@ abstract class AppDatabase : RoomDatabase() {
                 0,
             )
             val databaseFile = appContext.getDatabasePath(DATABASE_NAME)
-            val backupFile = DatabaseMigrationBackup.defaultV1BackupFile(databaseFile)
+            val v1BackupFile = DatabaseMigrationBackup.defaultV1BackupFile(databaseFile)
+            val v2BackupFile = DatabaseMigrationBackup.defaultV2BackupFile(databaseFile)
             val passphrase = DatabaseKeyManager(appContext).getOrCreatePassphrase()
             var passphraseCopy: ByteArray? = null
             var database: AppDatabase? = null
             try {
                 DatabaseMigrationBackup.backupBeforeV2MigrationIfNeeded(
                     databaseFile = databaseFile,
-                    backupFile = backupFile,
-                    alreadyMigratedToV2 = recordedSchemaVersion >= DatabaseMigrationBackup.TARGET_SCHEMA_VERSION,
+                    backupFile = v1BackupFile,
+                    alreadyMigratedToV2 = recordedSchemaVersion >= DatabaseMigrationBackup.V2_SCHEMA_VERSION,
+                )
+                DatabaseMigrationBackup.backupBeforeV3MigrationIfNeeded(
+                    databaseFile = databaseFile,
+                    backupFile = v2BackupFile,
+                    recordedSchemaVersion = recordedSchemaVersion,
                 )
                 passphraseCopy = passphrase.copyOf()
                 database = Room.databaseBuilder(appContext, AppDatabase::class.java, DATABASE_NAME)

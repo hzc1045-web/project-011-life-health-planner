@@ -1,23 +1,31 @@
 package com.project011.lifehealthplanner.ui
 
+import com.project011.lifehealthplanner.backup.OriginOsHealthDiagnostics
+import com.project011.lifehealthplanner.backup.SafBackupTreeState
 import com.project011.lifehealthplanner.data.TodayReplanPreview
 import com.project011.lifehealthplanner.data.command.DeferralReason
 import com.project011.lifehealthplanner.data.command.OutboxSyncStatus
 import com.project011.lifehealthplanner.data.local.AdHocBusyBlockEntity
+import com.project011.lifehealthplanner.data.local.CalibrationStatEntity
 import com.project011.lifehealthplanner.data.local.CommitmentEntity
 import com.project011.lifehealthplanner.data.local.CompletionLedgerEntity
+import com.project011.lifehealthplanner.data.local.ConstraintEntity
+import com.project011.lifehealthplanner.data.local.DailyReviewEntity
 import com.project011.lifehealthplanner.data.local.HealthRecordEntity
+import com.project011.lifehealthplanner.data.local.HealthRecordV2Entity
 import com.project011.lifehealthplanner.data.local.LifeGoalEntity
 import com.project011.lifehealthplanner.data.local.MedicationEntity
 import com.project011.lifehealthplanner.data.local.PlanEntity
 import com.project011.lifehealthplanner.data.local.PlanItemEntity
 import com.project011.lifehealthplanner.data.local.RoutineBusyTemplateEntity
+import com.project011.lifehealthplanner.data.local.StepAnchorEntity
 import com.project011.lifehealthplanner.data.local.SyncOutboxEntity
 import com.project011.lifehealthplanner.data.local.UserProfileEntity
 import com.project011.lifehealthplanner.data.remote.ChatReplyDto
 import com.project011.lifehealthplanner.data.remote.PlanDraftDto
 import com.project011.lifehealthplanner.data.sync.OutboxReconcileSummary
 import com.project011.lifehealthplanner.domain.PlanValidationResult
+import com.project011.lifehealthplanner.domain.calibration.CalibrationReport
 import com.project011.lifehealthplanner.domain.ledger.CommitmentKind
 import com.project011.lifehealthplanner.domain.ledger.CommitmentProgress
 import com.project011.lifehealthplanner.domain.ledger.CommitmentUnit
@@ -84,6 +92,20 @@ data class AppUiState(
     // region Stage 1: non-blocking feedback bars
     val undoBanner: UndoBannerState? = null,
     val deferralBanner: DeferralBannerState? = null,
+    // endregion
+    // region Stage 2: trustworthy health v2, micro-review, Bayesian calibration, SAF & settings
+    val constraints: List<ConstraintEntity> = emptyList(),
+    val healthRecordsV2: List<HealthRecordV2Entity> = emptyList(),
+    val dailyReviews: List<DailyReviewEntity> = emptyList(),
+    val calibrationStats: List<CalibrationStatEntity> = emptyList(),
+    val stepAnchors: List<StepAnchorEntity> = emptyList(),
+    val calibrationReport: CalibrationReport? = null,
+    val safBackupState: SafBackupTreeState? = null,
+    val calendarMaskSensitive: Boolean = true,
+    val originOsDiagnostics: OriginOsHealthDiagnostics? = null,
+    val anomalyPromptDismissed: Boolean = false,
+    val backupReminderDismissed: Boolean = false,
+    val latestStepSummary: String? = null,
     // endregion
 )
 
