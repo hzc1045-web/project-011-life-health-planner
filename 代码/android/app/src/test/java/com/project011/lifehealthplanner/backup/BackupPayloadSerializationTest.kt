@@ -4,10 +4,15 @@ import androidx.annotation.Keep
 import com.google.gson.Gson
 import com.google.gson.JsonParser
 import com.project011.lifehealthplanner.data.BackupPayload
+import com.project011.lifehealthplanner.data.BackupV1Compatibility
+import com.project011.lifehealthplanner.data.local.ActionReceiptEntity
+import com.project011.lifehealthplanner.data.local.AdHocBusyBlockEntity
 import com.project011.lifehealthplanner.data.local.AiConsentReceiptEntity
 import com.project011.lifehealthplanner.data.local.BackupManifestEntity
 import com.project011.lifehealthplanner.data.local.CalendarLinkEntity
 import com.project011.lifehealthplanner.data.local.CheckInEntity
+import com.project011.lifehealthplanner.data.local.CommitmentEntity
+import com.project011.lifehealthplanner.data.local.CompletionLedgerEntity
 import com.project011.lifehealthplanner.data.local.ConstraintEntity
 import com.project011.lifehealthplanner.data.local.HealthRecordEntity
 import com.project011.lifehealthplanner.data.local.LifeGoalEntity
@@ -15,10 +20,14 @@ import com.project011.lifehealthplanner.data.local.MedicationEntity
 import com.project011.lifehealthplanner.data.local.PlanEntity
 import com.project011.lifehealthplanner.data.local.PlanItemEntity
 import com.project011.lifehealthplanner.data.local.RiskAlertEntity
+import com.project011.lifehealthplanner.data.local.RoutineBusyTemplateEntity
+import com.project011.lifehealthplanner.data.local.SyncOutboxEntity
 import com.project011.lifehealthplanner.data.local.UserProfileEntity
 import java.io.DataInputStream
 import java.io.File
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -97,7 +106,34 @@ class BackupPayloadSerializationTest {
             "goals" to listOf("id", "domain", "title", "target", "priority", "targetDate", "status", "createdAt"),
             "constraints" to listOf("id", "kind", "details", "isHard", "createdAt"),
             "plans" to listOf("id", "title", "periodStart", "periodEnd", "status", "riskLevel", "riskMessage", "summary", "rationaleJson", "reviewQuestionsJson", "createdAt"),
-            "planItems" to listOf("id", "planId", "domain", "title", "description", "startAt", "endAt", "priority", "energy", "estimatedCost", "goalIdsJson", "reminderMinutesJson", "safetyTagsJson", "status"),
+            "planItems" to listOf(
+                "id",
+                "planId",
+                "domain",
+                "title",
+                "description",
+                "startAt",
+                "endAt",
+                "priority",
+                "energy",
+                "estimatedCost",
+                "goalIdsJson",
+                "reminderMinutesJson",
+                "safetyTagsJson",
+                "status",
+                "commitmentId",
+                "estimatedMinutes",
+                "intensityLevel",
+                "splittable",
+                "minChunkMinutes",
+                "setupCommuteMinutes",
+                "recoveryMinutes",
+                "isLocked",
+                "postponeCount",
+                "dependsOnJson",
+                "version",
+                "updatedAt",
+            ),
             "checkIns" to listOf("id", "planItemId", "status", "difficulty", "energy", "note", "createdAt"),
             "riskAlerts" to listOf("id", "level", "message", "source", "createdAt", "resolvedAt"),
             "calendarLinks" to listOf("planItemId", "eventId", "calendarId"),
@@ -113,7 +149,7 @@ class BackupPayloadSerializationTest {
     }
 
     @Test
-    fun backupPayloadAndAllTwelveEntitiesHaveKeepAnnotation() {
+    fun backupPayloadAndAllEighteenEntitiesHaveKeepAnnotation() {
         val protectedClasses = listOf(
             BackupPayload::class.java,
             UserProfileEntity::class.java,
@@ -128,8 +164,14 @@ class BackupPayloadSerializationTest {
             CalendarLinkEntity::class.java,
             AiConsentReceiptEntity::class.java,
             BackupManifestEntity::class.java,
+            CommitmentEntity::class.java,
+            CompletionLedgerEntity::class.java,
+            RoutineBusyTemplateEntity::class.java,
+            AdHocBusyBlockEntity::class.java,
+            ActionReceiptEntity::class.java,
+            SyncOutboxEntity::class.java,
         )
-        assertEquals(13, protectedClasses.size)
+        assertEquals(19, protectedClasses.size)
 
         protectedClasses.forEach { clazz ->
             assertTrue(
@@ -137,6 +179,160 @@ class BackupPayloadSerializationTest {
                 hasClassAnnotation(clazz, Keep::class.java),
             )
         }
+    }
+
+    @Test
+    fun legacyV1BackupJsonWithoutV2PlanItemColumnsRestoresLosslesslyThroughCompatibilityLayer() {
+        val ts = 1_760_000_000_000L
+        val planCreatedAt = ts - 3_600_000L
+        val v1Json = """
+            {
+              "version": 1,
+              "exportedAt": $ts,
+              "profile": {
+                "id": 1,
+                "displayName": "旧版用户",
+                "birthDate": "1995-06-15",
+                "ageBand": "30-39",
+                "heightCm": 172.5,
+                "weightKg": 66.2,
+                "region": "CN-BJ",
+                "emergencyNumber": "120",
+                "conditionsJson": "[]",
+                "allergiesJson": "[]",
+                "preferencesJson": "[]",
+                "workSchedule": "09:30-18:30",
+                "sleepHours": 7.5,
+                "weeklyBudget": 500.0,
+                "timezone": "Asia/Shanghai",
+                "appLockEnabled": true,
+                "onboardingComplete": true,
+                "updatedAt": $ts
+              },
+              "healthRecords": [
+                {
+                  "id": "hr-v1",
+                  "kind": "sleep",
+                  "value": 7.5,
+                  "unit": "h",
+                  "observedAt": $ts,
+                  "source": "manual"
+                }
+              ],
+              "medications": [],
+              "goals": [
+                {
+                  "id": "goal-v1",
+                  "domain": "health",
+                  "title": "保持规律步行",
+                  "target": "每周3次",
+                  "priority": 5,
+                  "targetDate": ${ts + 2_592_000_000L},
+                  "status": "active",
+                  "createdAt": $planCreatedAt
+                }
+              ],
+              "constraints": [],
+              "plans": [
+                {
+                  "id": "plan-v1",
+                  "title": "旧版周计划",
+                  "periodStart": $ts,
+                  "periodEnd": ${ts + 604_800_000L},
+                  "status": "confirmed",
+                  "riskLevel": "normal",
+                  "riskMessage": "",
+                  "summary": "旧版摘要",
+                  "rationaleJson": "[]",
+                  "reviewQuestionsJson": "[]",
+                  "createdAt": $planCreatedAt
+                }
+              ],
+              "planItems": [
+                {
+                  "id": "item-v1-45m",
+                  "planId": "plan-v1",
+                  "domain": "health",
+                  "title": "晚饭后快走",
+                  "description": "不含任何 v2 字段",
+                  "startAt": $ts,
+                  "endAt": ${ts + 45 * 60_000L},
+                  "priority": 4,
+                  "energy": "medium",
+                  "estimatedCost": 0.0,
+                  "goalIdsJson": "[\"goal-v1\"]",
+                  "reminderMinutesJson": "[15]",
+                  "safetyTagsJson": "[]",
+                  "status": "planned"
+                },
+                {
+                  "id": "item-v1-short",
+                  "planId": "plan-v1",
+                  "domain": "life",
+                  "title": "短拉伸",
+                  "description": "",
+                  "startAt": ${ts + 3_600_000L},
+                  "endAt": ${ts + 3_600_000L + 10 * 60_000L},
+                  "priority": 3,
+                  "energy": "low",
+                  "estimatedCost": 0.0,
+                  "goalIdsJson": "[]",
+                  "reminderMinutesJson": "[]",
+                  "safetyTagsJson": "[]",
+                  "status": "planned"
+                }
+              ],
+              "checkIns": [],
+              "riskAlerts": [],
+              "calendarLinks": [],
+              "consentReceipts": [],
+              "backupManifests": []
+            }
+        """.trimIndent()
+
+        val encryptPassword = "v1-compat-password!".toCharArray()
+        val envelope = BackupCrypto.encrypt(v1Json, encryptPassword)
+        val decryptPassword = "v1-compat-password!".toCharArray()
+        val decryptedJson = BackupCrypto.decrypt(envelope, decryptPassword)
+
+        val rawPayload = gson.fromJson(decryptedJson, BackupPayload::class.java)
+        val normalized = BackupV1Compatibility.normalizeBackupPayloadV1(rawPayload)
+
+        assertEquals(1, normalized.version)
+        assertEquals("旧版用户", normalized.profile?.displayName)
+        assertEquals(1, normalized.healthRecords.size)
+        assertEquals(1, normalized.goals.size)
+        assertEquals(1, normalized.plans.size)
+        assertEquals(2, normalized.planItems.size)
+
+        val first = normalized.planItems[0]
+        assertEquals("item-v1-45m", first.id)
+        assertEquals("plan-v1", first.planId)
+        assertEquals("晚饭后快走", first.title)
+        assertNull(first.commitmentId)
+        assertEquals(45, first.estimatedMinutes)
+        assertEquals("light", first.intensityLevel)
+        assertFalse(first.splittable)
+        assertEquals(25, first.minChunkMinutes)
+        assertEquals(0, first.setupCommuteMinutes)
+        assertEquals(0, first.recoveryMinutes)
+        assertFalse(first.isLocked)
+        assertEquals(0, first.postponeCount)
+        assertEquals("[]", first.dependsOnJson)
+        assertEquals(1, first.version)
+        assertEquals(planCreatedAt, first.updatedAt)
+
+        // Ensure Kotlin copy() and re-serialization work with zero NPEs after normalization.
+        val copied = first.copy(status = "completed")
+        assertEquals("completed", copied.status)
+        assertEquals("light", copied.intensityLevel)
+        assertEquals("[]", copied.dependsOnJson)
+
+        val second = normalized.planItems[1]
+        assertEquals("item-v1-short", second.id)
+        assertEquals(15, second.estimatedMinutes)
+        assertEquals(1, second.version)
+        assertEquals(planCreatedAt, second.updatedAt)
     }
 
     @Test
@@ -262,6 +458,18 @@ class BackupPayloadSerializationTest {
                     reminderMinutesJson = "[15,5]",
                     safetyTagsJson = "[\"low_impact\"]",
                     status = "planned",
+                    commitmentId = "comm-1",
+                    estimatedMinutes = 30,
+                    intensityLevel = "moderate",
+                    splittable = false,
+                    minChunkMinutes = 25,
+                    setupCommuteMinutes = 5,
+                    recoveryMinutes = 10,
+                    isLocked = false,
+                    postponeCount = 0,
+                    dependsOnJson = "[]",
+                    version = 1,
+                    updatedAt = ts,
                 ),
             ),
             checkIns = listOf(

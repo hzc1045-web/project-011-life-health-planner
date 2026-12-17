@@ -3,10 +3,10 @@
 
 Checks:
 1. Validates the R8 mapping.txt is non-empty and syntactically valid.
-2. Ensures BackupPayload, all 12 Room *Entity classes, and BackupEnvelopeDto keep
+2. Ensures BackupPayload, all 18 Room *Entity classes, and BackupEnvelopeDto keep
    their original class names and serialized field names whenever present in mapping.txt.
 3. When --apk is provided (or a sibling Gradle release APK exists next to mapping.txt),
-   parses classes*.dex directly with the Python standard library to confirm all 14
+   parses classes*.dex directly with the Python standard library to confirm all 20
    protected classes and their expected serialized fields exist verbatim in the APK.
 """
 
@@ -120,6 +120,18 @@ PROTECTED_MODELS: dict[str, tuple[str, ...]] = {
         "reminderMinutesJson",
         "safetyTagsJson",
         "status",
+        "commitmentId",
+        "estimatedMinutes",
+        "intensityLevel",
+        "splittable",
+        "minChunkMinutes",
+        "setupCommuteMinutes",
+        "recoveryMinutes",
+        "isLocked",
+        "postponeCount",
+        "dependsOnJson",
+        "version",
+        "updatedAt",
     ),
     "com.project011.lifehealthplanner.data.local.CheckInEntity": (
         "id",
@@ -155,6 +167,86 @@ PROTECTED_MODELS: dict[str, tuple[str, ...]] = {
         "sha256",
         "serverReceiptId",
         "status",
+    ),
+    "com.project011.lifehealthplanner.data.local.CommitmentEntity": (
+        "id",
+        "goalId",
+        "kind",
+        "unit",
+        "targetAmount",
+        "minSessionMinutes",
+        "periodKey",
+        "timezone",
+        "domain",
+        "title",
+        "priority",
+        "splittable",
+        "minChunkMinutes",
+        "defaultDurationMinutes",
+        "energyDemand",
+        "intensityLevel",
+        "deadlineAt",
+        "status",
+        "version",
+        "changeReason",
+        "createdAt",
+        "updatedAt",
+    ),
+    "com.project011.lifehealthplanner.data.local.CompletionLedgerEntity": (
+        "operationId",
+        "planItemId",
+        "commitmentId",
+        "actionType",
+        "actualMinutes",
+        "isEstimated",
+        "countsAsSession",
+        "effectiveDate",
+        "effectiveWeek",
+        "originalCommitmentWeek",
+        "deferralReason",
+        "difficulty",
+        "energy",
+        "revokedByOperationId",
+        "note",
+        "createdAt",
+    ),
+    "com.project011.lifehealthplanner.data.local.RoutineBusyTemplateEntity": (
+        "id",
+        "dayOfWeekMask",
+        "startMin",
+        "endMin",
+        "label",
+        "enabled",
+        "createdAt",
+        "updatedAt",
+    ),
+    "com.project011.lifehealthplanner.data.local.AdHocBusyBlockEntity": (
+        "id",
+        "logicalDate",
+        "startMin",
+        "endMin",
+        "label",
+        "createdAt",
+    ),
+    "com.project011.lifehealthplanner.data.local.ActionReceiptEntity": (
+        "operationId",
+        "commandType",
+        "targetId",
+        "expectedVersion",
+        "status",
+        "reversePayloadJson",
+        "createdAt",
+    ),
+    "com.project011.lifehealthplanner.data.local.SyncOutboxEntity": (
+        "outboxId",
+        "targetType",
+        "planItemId",
+        "itemVersion",
+        "desiredAction",
+        "syncStatus",
+        "retryCount",
+        "lastError",
+        "updatedAt",
     ),
     "com.project011.lifehealthplanner.data.remote.BackupEnvelopeDto": (
         "version",
@@ -491,7 +583,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    print("[PASS] All 14 backup & Room entity classes and serialized fields are preserved.")
+    print(
+        f"[PASS] All {len(PROTECTED_MODELS)} backup & Room entity classes "
+        "and serialized fields are preserved."
+    )
     return 0
 
 

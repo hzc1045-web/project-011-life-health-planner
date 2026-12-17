@@ -1,57 +1,39 @@
 package com.project011.lifehealthplanner.notifications
 
-import android.Manifest
-import android.app.NotificationChannel
-import android.app.NotificationManager
 import android.content.Context
-import android.content.pm.PackageManager
-import androidx.core.app.NotificationCompat
-import androidx.core.app.NotificationManagerCompat
-import androidx.core.content.ContextCompat
 import androidx.work.CoroutineWorker
 import androidx.work.Data
-import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
-import com.project011.lifehealthplanner.R
 import com.project011.lifehealthplanner.data.local.PlanItemEntity
-import java.util.concurrent.TimeUnit
 import java.time.ZonedDateTime
+import java.util.concurrent.TimeUnit
 
 class ReminderWorker(context: Context, parameters: WorkerParameters) :
     CoroutineWorker(context, parameters) {
     override suspend fun doWork(): Result {
-        createChannel(applicationContext)
-        if (
-            android.os.Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(applicationContext, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            return Result.success()
-        }
         val title = inputData.getString(KEY_TITLE) ?: return Result.failure()
         val itemId = inputData.getString(KEY_ITEM_ID) ?: return Result.failure()
-        val message = inputData.getString(KEY_MESSAGE) ?: "计划即将开始，打开应用确认当前状态。"
-        val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle(title)
-            .setContentText(message)
-            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-            .setAutoCancel(true)
-            .build()
-        NotificationManagerCompat.from(applicationContext)
-            .notify(itemId.hashCode(), notification)
+        val message = inputData.getString(KEY_MESSAGE)
+            ?: ExactReminderScheduler.DEFAULT_REMINDER_MESSAGE
+        ExactReminderScheduler.showReminderNotification(
+            context = applicationContext,
+            itemId = itemId,
+            title = title,
+            message = message,
+        )
         return Result.success()
     }
 
     companion object {
-        private const val CHANNEL_ID = "plan_reminders"
         private const val KEY_TITLE = "title"
         private const val KEY_ITEM_ID = "item_id"
         private const val KEY_MESSAGE = "message"
+        private const val DAILY_REVIEW_WORK_NAME = "daily-review"
 
         fun schedule(context: Context, item: PlanItemEntity, reminderMinutes: Int) {
             val triggerAt = item.startAt - TimeUnit.MINUTES.toMillis(reminderMinutes.toLong())
@@ -73,38 +55,92 @@ class ReminderWorker(context: Context, parameters: WorkerParameters) :
         }
 
         fun cancel(context: Context, itemId: String) {
-            WorkManager.getInstance(context).cancelAllWorkByTag(ReminderPolicy.itemTag(itemId))
+            runCatching {
+                WorkManager.getInstance(context).cancelAllWorkByTag(ReminderPolicy.itemTag(itemId))
+            }
+            runCatching {
+                ExactReminderScheduler(context).cancelItem(itemId)
+            }
         }
 
         fun createChannel(context: Context) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "计划提醒",
-                NotificationManager.IMPORTANCE_DEFAULT,
-            ).apply { description = "已确认生活计划的本地提醒" }
-            context.getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+            ExactReminderScheduler.createNotificationChannel(context)
         }
 
-        fun scheduleDailyReview(context: Context) {
-            val now = ZonedDateTime.now()
-            var nextReview = now.withHour(21).withMinute(0).withSecond(0).withNano(0)
-            if (!nextReview.isAfter(now)) nextReview = nextReview.plusDays(1)
-            val delay = java.time.Duration.between(now, nextReview).toMillis()
+        /**
+         * Schedules the daily evening review notification without resetting tonight's pending work
+         * on repeated cold starts (fixes X6).
+         */
+        fun scheduleDailyReview(
+            context: Context,
+            targetHour: Int = DailyReviewSchedulePolicy.DEFAULT_HOUR,
+            targetMinute: Int = DailyReviewSchedulePolicy.DEFAULT_MINUTE,
+        ) {
+            require(targetHour in 0..23) { "targetHour must be in 0..23" }
+            require(targetMinute in 0..59) { "targetMinute must be in 0..59" }
+
+            val appContext = context.applicationContext ?: context
+            val prefs = appContext.getSharedPreferences(
+                DailyReviewSchedulePolicy.PREFS_NAME,
+                Context.MODE_PRIVATE,
+            )
+            val alreadyScheduled = prefs.getBoolean(
+                DailyReviewSchedulePolicy.KEY_DAILY_REVIEW_SCHEDULED,
+                false,
+            )
+            val scheduledHour = if (prefs.contains(DailyReviewSchedulePolicy.KEY_DAILY_REVIEW_HOUR)) {
+                prefs.getInt(DailyReviewSchedulePolicy.KEY_DAILY_REVIEW_HOUR, -1)
+                    .takeIf { it in 0..23 }
+            } else {
+                null
+            }
+            val scheduledMinute = if (prefs.contains(DailyReviewSchedulePolicy.KEY_DAILY_REVIEW_MINUTE)) {
+                prefs.getInt(DailyReviewSchedulePolicy.KEY_DAILY_REVIEW_MINUTE, -1)
+                    .takeIf { it in 0..59 }
+            } else {
+                null
+            }
+
+            val enqueueMode = DailyReviewSchedulePolicy.resolveEnqueueMode(
+                alreadyScheduled = alreadyScheduled,
+                scheduledHour = scheduledHour,
+                scheduledMinute = scheduledMinute,
+                targetHour = targetHour,
+                targetMinute = targetMinute,
+            )
+            if (enqueueMode == DailyReviewEnqueueMode.SKIP) return
+
+            val delay = DailyReviewSchedulePolicy.initialDelayMillis(
+                now = ZonedDateTime.now(),
+                targetHour = targetHour,
+                targetMinute = targetMinute,
+            )
             val data = Data.Builder()
                 .putString(KEY_TITLE, "晚间复盘")
-                .putString(KEY_ITEM_ID, "daily-review")
+                .putString(KEY_ITEM_ID, DAILY_REVIEW_WORK_NAME)
                 .putString(KEY_MESSAGE, "记录今天的完成情况、难度和精力，为下一周期调整计划。")
                 .build()
             val work = PeriodicWorkRequestBuilder<ReminderWorker>(24, TimeUnit.HOURS)
                 .setInitialDelay(delay, TimeUnit.MILLISECONDS)
                 .setInputData(data)
-                .addTag("daily-review")
+                .addTag(DAILY_REVIEW_WORK_NAME)
                 .build()
-            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-                "daily-review",
-                ExistingPeriodicWorkPolicy.UPDATE,
+
+            val policy = when (enqueueMode) {
+                DailyReviewEnqueueMode.KEEP -> ExistingPeriodicWorkPolicy.KEEP
+                DailyReviewEnqueueMode.UPDATE -> ExistingPeriodicWorkPolicy.UPDATE
+                DailyReviewEnqueueMode.SKIP -> return
+            }
+            WorkManager.getInstance(appContext).enqueueUniquePeriodicWork(
+                DAILY_REVIEW_WORK_NAME,
+                policy,
                 work,
             )
+            prefs.edit()
+                .putBoolean(DailyReviewSchedulePolicy.KEY_DAILY_REVIEW_SCHEDULED, true)
+                .putInt(DailyReviewSchedulePolicy.KEY_DAILY_REVIEW_HOUR, targetHour)
+                .putInt(DailyReviewSchedulePolicy.KEY_DAILY_REVIEW_MINUTE, targetMinute)
+                .apply()
         }
     }
 }

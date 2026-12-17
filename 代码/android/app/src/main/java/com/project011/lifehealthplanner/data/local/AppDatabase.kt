@@ -20,8 +20,14 @@ import net.zetetic.database.sqlcipher.SupportOpenHelperFactory
         CalendarLinkEntity::class,
         AiConsentReceiptEntity::class,
         BackupManifestEntity::class,
+        CommitmentEntity::class,
+        CompletionLedgerEntity::class,
+        RoutineBusyTemplateEntity::class,
+        AdHocBusyBlockEntity::class,
+        ActionReceiptEntity::class,
+        SyncOutboxEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = true,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -43,15 +49,39 @@ abstract class AppDatabase : RoomDatabase() {
         fun openVerified(context: Context): AppDatabase {
             val appContext = context.applicationContext ?: context
             System.loadLibrary("sqlcipher")
+            val migrationPrefs = appContext.getSharedPreferences(
+                DatabaseMigrationBackup.MIGRATION_PREFS_NAME,
+                Context.MODE_PRIVATE,
+            )
+            val recordedSchemaVersion = migrationPrefs.getInt(
+                DatabaseMigrationBackup.KEY_SCHEMA_VERSION,
+                0,
+            )
+            val databaseFile = appContext.getDatabasePath(DATABASE_NAME)
+            val backupFile = DatabaseMigrationBackup.defaultV1BackupFile(databaseFile)
             val passphrase = DatabaseKeyManager(appContext).getOrCreatePassphrase()
             var passphraseCopy: ByteArray? = null
             var database: AppDatabase? = null
             try {
+                DatabaseMigrationBackup.backupBeforeV2MigrationIfNeeded(
+                    databaseFile = databaseFile,
+                    backupFile = backupFile,
+                    alreadyMigratedToV2 = recordedSchemaVersion >= DatabaseMigrationBackup.TARGET_SCHEMA_VERSION,
+                )
                 passphraseCopy = passphrase.copyOf()
                 database = Room.databaseBuilder(appContext, AppDatabase::class.java, DATABASE_NAME)
                     .openHelperFactory(SupportOpenHelperFactory(passphraseCopy))
+                    .addMigrations(*DatabaseMigrations.ALL_MIGRATIONS)
                     .build()
                 database.openHelper.writableDatabase
+                if (recordedSchemaVersion < DatabaseMigrationBackup.TARGET_SCHEMA_VERSION) {
+                    migrationPrefs.edit()
+                        .putInt(
+                            DatabaseMigrationBackup.KEY_SCHEMA_VERSION,
+                            DatabaseMigrationBackup.TARGET_SCHEMA_VERSION,
+                        )
+                        .apply()
+                }
                 return database
             } catch (error: Throwable) {
                 runCatching { database?.close() }

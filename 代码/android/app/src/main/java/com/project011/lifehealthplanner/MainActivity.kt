@@ -22,6 +22,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -34,6 +35,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.withResumed
+import com.project011.lifehealthplanner.notifications.ExactReminderScheduler
 import com.project011.lifehealthplanner.pairing.PairingLinkParser
 import com.project011.lifehealthplanner.pairing.PairingLinkResult
 import com.project011.lifehealthplanner.pairing.PairingRequest
@@ -49,9 +51,19 @@ class MainActivity : FragmentActivity() {
     private var pendingPairing by mutableStateOf<PairingRequest?>(null)
     private var pairingLinkError by mutableStateOf<String?>(null)
 
+    /** Monotonic token: every reminder-notification tap bumps it so the UI jumps to 「今日」. */
+    private var navigateToTodayToken by mutableIntStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         handlePairingIntent(intent)
+        // A recreated activity (configuration change / process restore) must not replay
+        // the original notification navigation.
+        if (savedInstanceState == null) {
+            handleNavigationIntent(intent)
+        } else {
+            intent?.removeExtra(ExactReminderScheduler.EXTRA_NAVIGATE_DESTINATION)
+        }
         setContent {
             LifeHealthTheme {
                 Surface(
@@ -78,7 +90,12 @@ class MainActivity : FragmentActivity() {
                                     onAuthenticated = viewModel::onAppUnlocked,
                                 )
                             } else {
-                                LifeHealthApp(viewModel, state)
+                                LifeHealthApp(
+                                    viewModel = viewModel,
+                                    state = state,
+                                    navigateToTodayToken = navigateToTodayToken,
+                                    onNavigateToTodayConsumed = { navigateToTodayToken = 0 },
+                                )
                                 PairingLinkDialogs(
                                     request = pendingPairing,
                                     error = pairingLinkError,
@@ -103,6 +120,16 @@ class MainActivity : FragmentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handlePairingIntent(intent)
+        handleNavigationIntent(intent)
+    }
+
+    private fun handleNavigationIntent(intent: Intent?) {
+        val destination = intent?.getStringExtra(ExactReminderScheduler.EXTRA_NAVIGATE_DESTINATION) ?: return
+        // Consume the extra so that configuration changes never trigger a duplicate jump.
+        intent.removeExtra(ExactReminderScheduler.EXTRA_NAVIGATE_DESTINATION)
+        if (destination == ExactReminderScheduler.DESTINATION_TODAY) {
+            navigateToTodayToken += 1
+        }
     }
 
     private fun handlePairingIntent(intent: Intent?) {

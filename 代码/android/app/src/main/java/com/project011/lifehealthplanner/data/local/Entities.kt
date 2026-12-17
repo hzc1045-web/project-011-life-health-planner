@@ -102,7 +102,12 @@ data class PlanEntity(
             onDelete = ForeignKey.CASCADE,
         ),
     ],
-    indices = [Index("planId"), Index("startAt"), Index("status")],
+    indices = [
+        Index("planId"),
+        Index("startAt"),
+        Index("status"),
+        Index("commitmentId"),
+    ],
 )
 data class PlanItemEntity(
     @PrimaryKey val id: String,
@@ -119,6 +124,18 @@ data class PlanItemEntity(
     val reminderMinutesJson: String = "[]",
     val safetyTagsJson: String = "[]",
     val status: String = "planned",
+    val commitmentId: String? = null,
+    val estimatedMinutes: Int = 30,
+    val intensityLevel: String = "light",
+    val splittable: Boolean = false,
+    val minChunkMinutes: Int = 25,
+    val setupCommuteMinutes: Int = 0,
+    val recoveryMinutes: Int = 0,
+    val isLocked: Boolean = false,
+    val postponeCount: Int = 0,
+    val dependsOnJson: String = "[]",
+    val version: Int = 1,
+    val updatedAt: Long = 0L,
 )
 
 @Keep
@@ -172,4 +189,166 @@ data class BackupManifestEntity(
     val sha256: String,
     val serverReceiptId: String,
     val status: String,
+)
+
+@Keep
+@Entity(
+    tableName = "commitments",
+    foreignKeys = [
+        ForeignKey(
+            entity = LifeGoalEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["goalId"],
+            onDelete = ForeignKey.SET_NULL,
+        ),
+    ],
+    indices = [
+        Index("goalId"),
+        Index("periodKey"),
+        Index("status"),
+        Index("kind"),
+    ],
+)
+data class CommitmentEntity(
+    @PrimaryKey val id: String,
+    val goalId: String? = null,
+    val kind: String,
+    val unit: String,
+    val targetAmount: Int,
+    val minSessionMinutes: Int = 15,
+    val periodKey: String,
+    val timezone: String,
+    val domain: String,
+    val title: String,
+    val priority: Int = 3,
+    val splittable: Boolean = false,
+    val minChunkMinutes: Int = 25,
+    val defaultDurationMinutes: Int = 30,
+    val energyDemand: String = "medium",
+    val intensityLevel: String = "light",
+    val deadlineAt: Long? = null,
+    val status: String = "active",
+    val version: Int = 1,
+    val changeReason: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Keep
+@Entity(
+    tableName = "completion_ledger",
+    foreignKeys = [
+        ForeignKey(
+            entity = PlanItemEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["planItemId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+        ForeignKey(
+            entity = CommitmentEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["commitmentId"],
+            onDelete = ForeignKey.SET_NULL,
+        ),
+    ],
+    indices = [
+        Index("planItemId"),
+        Index("commitmentId"),
+        Index("effectiveWeek"),
+        Index("originalCommitmentWeek"),
+        Index("createdAt"),
+    ],
+)
+data class CompletionLedgerEntity(
+    @PrimaryKey val operationId: String,
+    val planItemId: String,
+    val commitmentId: String? = null,
+    val actionType: String,
+    val actualMinutes: Int? = null,
+    val isEstimated: Boolean = false,
+    val countsAsSession: Boolean = false,
+    val effectiveDate: String,
+    val effectiveWeek: String,
+    val originalCommitmentWeek: String,
+    val deferralReason: String? = null,
+    val difficulty: Int? = null,
+    val energy: Int? = null,
+    val revokedByOperationId: String? = null,
+    val note: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+)
+
+@Keep
+@Entity(
+    tableName = "routine_busy_templates",
+    indices = [Index("enabled")],
+)
+data class RoutineBusyTemplateEntity(
+    @PrimaryKey val id: String,
+    val dayOfWeekMask: Int,
+    val startMin: Int,
+    val endMin: Int,
+    val label: String,
+    val enabled: Boolean = true,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+@Keep
+@Entity(
+    tableName = "ad_hoc_busy_blocks",
+    indices = [Index("logicalDate")],
+)
+data class AdHocBusyBlockEntity(
+    @PrimaryKey val id: String,
+    val logicalDate: String,
+    val startMin: Int,
+    val endMin: Int,
+    val label: String,
+    val createdAt: Long = System.currentTimeMillis(),
+)
+
+@Keep
+@Entity(
+    tableName = "action_receipts",
+    indices = [Index("targetId"), Index("createdAt")],
+)
+data class ActionReceiptEntity(
+    @PrimaryKey val operationId: String,
+    val commandType: String,
+    val targetId: String,
+    val expectedVersion: Int,
+    val status: String,
+    val reversePayloadJson: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+)
+
+@Keep
+@Entity(
+    tableName = "sync_outbox",
+    foreignKeys = [
+        ForeignKey(
+            entity = PlanItemEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["planItemId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+    indices = [
+        Index("planItemId"),
+        Index("syncStatus"),
+        Index("targetType"),
+        Index("updatedAt"),
+    ],
+)
+data class SyncOutboxEntity(
+    @PrimaryKey val outboxId: String,
+    val targetType: String,
+    val planItemId: String,
+    val itemVersion: Int,
+    val desiredAction: String,
+    val syncStatus: String,
+    val retryCount: Int = 0,
+    val lastError: String = "",
+    val updatedAt: Long = System.currentTimeMillis(),
 )

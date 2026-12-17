@@ -1,6 +1,7 @@
 package com.project011.lifehealthplanner.ui
 
 import android.app.Application
+import android.content.Intent
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.gson.Gson
@@ -8,13 +9,24 @@ import com.project011.lifehealthplanner.LifeHealthApplication
 import com.project011.lifehealthplanner.data.AppRepository
 import com.project011.lifehealthplanner.data.IQOO_WATCH_DAILY_SOURCE
 import com.project011.lifehealthplanner.data.ManualHealthValue
+import com.project011.lifehealthplanner.data.command.CommandResult
+import com.project011.lifehealthplanner.data.local.AdHocBusyBlockEntity
+import com.project011.lifehealthplanner.data.local.CommitmentEntity
+import com.project011.lifehealthplanner.data.local.CompletionLedgerEntity
 import com.project011.lifehealthplanner.data.local.DatabaseInitState
 import com.project011.lifehealthplanner.data.local.HealthRecordEntity
 import com.project011.lifehealthplanner.data.local.LifeGoalEntity
 import com.project011.lifehealthplanner.data.local.MedicationEntity
 import com.project011.lifehealthplanner.data.local.PlanEntity
 import com.project011.lifehealthplanner.data.local.PlanItemEntity
+import com.project011.lifehealthplanner.data.local.RoutineBusyTemplateEntity
+import com.project011.lifehealthplanner.data.local.SyncOutboxEntity
 import com.project011.lifehealthplanner.data.local.UserProfileEntity
+import com.project011.lifehealthplanner.domain.ledger.CommitmentLedgerEngine
+import com.project011.lifehealthplanner.domain.ledger.CommitmentProgress
+import com.project011.lifehealthplanner.domain.planner.PlanOption
+import com.project011.lifehealthplanner.domain.planner.PlanningOutcome
+import com.project011.lifehealthplanner.domain.planner.RejectedAssignment
 import com.project011.lifehealthplanner.domain.PlanPeriod
 import com.project011.lifehealthplanner.domain.RiskDetector
 import com.project011.lifehealthplanner.domain.RiskLevel
@@ -25,6 +37,7 @@ import com.project011.lifehealthplanner.health.StepCounterUnavailableException
 import com.project011.lifehealthplanner.security.AppLockToggleDecision
 import com.project011.lifehealthplanner.security.evaluateAppLockToggle
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
@@ -40,10 +53,13 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import retrofit2.HttpException
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import java.util.UUID
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -71,13 +87,38 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 val planningData = combine(repo.plans, repo.planItems) { plans, planItems ->
                     PlanningData(plans, planItems)
                 }
-                combine(personalData, planningData) { personal, planning ->
+                val commitmentData = combine(
+                    repo.allGoals,
+                    repo.commitments,
+                    repo.completionLedger,
+                ) { allGoals, commitments, ledger ->
+                    CommitmentData(
+                        allGoals = allGoals,
+                        commitments = commitments,
+                        ledger = ledger,
+                        weekProgress = CommitmentLedgerEngine.computeProgress(
+                            commitments = commitments,
+                            ledger = ledger,
+                            targetWeekKey = CommitmentLedgerEngine.weekKeyOf(LocalDate.now()),
+                        ),
+                    )
+                }
+                val busyData = combine(
+                    repo.routineBusyTemplates,
+                    repo.adHocBusyBlocks,
+                    repo.syncOutbox,
+                ) { routine, adHoc, outbox ->
+                    BusyData(routine, adHoc, outbox)
+                }
+                combine(personalData, planningData, commitmentData, busyData) { personal, planning, commitment, busy ->
                     RepositorySnapshot(
                         databaseState = dbState,
                         repository = repo,
                         profileLoaded = true,
                         personal = personal,
                         planning = planning,
+                        commitment = commitment,
+                        busy = busy,
                     )
                 }.onStart {
                     emit(
@@ -115,6 +156,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             medications = snapshot.personal.medications,
             plans = snapshot.planning.plans,
             planItems = snapshot.planning.planItems,
+            allGoals = snapshot.commitment.allGoals,
+            commitments = snapshot.commitment.commitments,
+            completionLedger = snapshot.commitment.ledger,
+            weekProgress = snapshot.commitment.weekProgress,
+            routineBusyTemplates = snapshot.busy.routineBusyTemplates,
+            adHocBusyBlocks = snapshot.busy.adHocBusyBlocks,
+            syncOutbox = snapshot.busy.syncOutbox,
             paired = repo?.isPaired() == true,
             companionServer = repo?.companionServer().orEmpty(),
         )
@@ -127,6 +175,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 .first()
                 .value
             refreshHealthConnectStatus(repo)
+            refreshReminderMode()
             if (repo.isPaired()) {
                 try {
                     updateCompanionStatus(repo)
@@ -509,6 +558,521 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         requireRepository().openHealthConnectManagement()
     }
 
+    // region Stage 1: lifecycle housekeeping (Monday rollover + Fresh Start + Outbox catch-up)
+    private var housekeepingJob: Job? = null
+    private var replanJob: Job? = null
+
+    fun runStartupHousekeeping() {
+        val repo = currentRepositoryOrNull() ?: return
+        if (housekeepingJob?.isActive == true) return
+        housekeepingJob = viewModelScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) { repo.runStartupHousekeeping() }
+                val shortfalls = withContext(Dispatchers.IO) {
+                    runCatching { repo.analyzeCurrentWeekShortfalls() }.getOrNull()
+                }
+                transient.update { current ->
+                    val fresh = result.freshStart
+                    current.copy(
+                        freshStartAssessment = if (fresh.triggered) {
+                            fresh
+                        } else {
+                            // Keep an already-shown welcome card for this session, but refresh
+                            // the shelved box contents from the latest evaluation.
+                            current.freshStartAssessment
+                                ?.takeIf { it.triggered }
+                                ?.copy(shelvedItems = fresh.shelvedItems)
+                                ?: fresh
+                        },
+                        freshStartDismissed = if (fresh.triggered) false else current.freshStartDismissed,
+                        rolledOverCommitmentCount = if (result.rolledOverCommitments.isNotEmpty()) {
+                            result.rolledOverCommitments.size
+                        } else {
+                            current.rolledOverCommitmentCount
+                        },
+                        outboxSummary = result.outboxSummary,
+                        weekShortfalls = shortfalls ?: current.weekShortfalls,
+                    )
+                }
+                refreshReminderMode()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                transient.update { it.copy(message = userFacingMessage(error)) }
+            }
+        }
+    }
+
+    fun dismissFreshStart() = transient.update { it.copy(freshStartDismissed = true) }
+
+    fun restoreShelvedPlanItem(itemId: String) = launchQuietAction {
+        val restored = requireRepository().restoreShelvedPlanItem(itemId)
+        transient.update { current ->
+            current.copy(
+                freshStartAssessment = current.freshStartAssessment?.let { assessment ->
+                    assessment.copy(shelvedItems = assessment.shelvedItems.filterNot { it.id == itemId })
+                },
+                message = if (restored != null) "已拾回今日：${restored.title}" else "该事项已不在搁置盒中",
+            )
+        }
+    }
+    // endregion
+
+    // region Stage 1: ad-hoc busy blocks & local replan (RH-CLPS)
+    fun addBusyOneHourFromNow(label: String = TodayUiPolicy.DEFAULT_BUSY_LABEL) = launchQuietAction {
+        val block = requireRepository().addBusyOneHourFromNow(label)
+        transient.update {
+            it.copy(
+                message = "已标记 ${TodayUiPolicy.formatMinuteRange(block.startMin, block.endMin)} 忙碌，正在局部重排",
+            )
+        }
+        recomputeReplan(resetRejections = false)
+    }
+
+    fun addAdHocBusyBlock(startMin: Int, endMin: Int, label: String) {
+        when (val validation = TodayUiPolicy.validateBusyRange(startMin, endMin, label)) {
+            is BusyRangeValidation.Invalid -> transient.update { it.copy(message = validation.message) }
+            is BusyRangeValidation.Valid -> launchQuietAction {
+                requireRepository().addAdHocBusyBlock(
+                    logicalDate = LocalDate.now(),
+                    startMin = validation.startMin,
+                    endMin = validation.endMin,
+                    label = validation.label,
+                )
+                transient.update {
+                    it.copy(
+                        message = "已划出 ${TodayUiPolicy.formatMinuteRange(validation.startMin, validation.endMin)}" +
+                            " · ${validation.label}，正在局部重排",
+                    )
+                }
+                recomputeReplan(resetRejections = false)
+            }
+        }
+    }
+
+    fun deleteAdHocBusyBlock(id: String) = launchQuietAction {
+        requireRepository().deleteAdHocBusyBlock(id)
+        if (transient.value.replanPreview != null) recomputeReplan(resetRejections = false)
+    }
+
+    fun previewReplanToday(userRestMode: Boolean = false) {
+        transient.update { it.copy(replanUserRestMode = userRestMode) }
+        launchQuietAction { recomputeReplan(resetRejections = transient.value.replanPreview == null) }
+    }
+
+    fun selectReplanOption(optionId: String) = transient.update { it.copy(selectedReplanOptionId = optionId) }
+
+    /** Adds a veto (windowId == null means "今日不做") and immediately recomputes the options. */
+    fun rejectReplanAssignment(taskId: String, windowId: String?) {
+        transient.update {
+            it.copy(rejectedReplanPairs = it.rejectedReplanPairs + RejectedAssignment(taskId, windowId))
+        }
+        launchQuietAction { recomputeReplan(resetRejections = false) }
+    }
+
+    fun dismissReplanPreview() {
+        replanJob?.cancel()
+        transient.update {
+            it.copy(
+                replanPreview = null,
+                selectedReplanOptionId = null,
+                rejectedReplanPairs = emptySet(),
+                replanComputing = false,
+                replanUserRestMode = false,
+            )
+        }
+    }
+
+    fun confirmReplanOption(option: PlanOption) = launchQuietAction {
+        val preview = transient.value.replanPreview ?: error("重排预览已失效，请重新点「局部重排」")
+        val ready = preview.outcome as? PlanningOutcome.Ready ?: error("当前处于安全暂停状态，无法采用方案")
+        val operationId = UUID.randomUUID().toString()
+        val result = withContext(Dispatchers.IO) {
+            requireRepository().applyReplanOption(
+                option = option,
+                snapshot = ready.preReplanSnapshot,
+                logicalDate = preview.logicalDate,
+                planId = preview.planId,
+                operationId = operationId,
+            )
+        }
+        if (result is CommandResult.Applied) {
+            transient.update {
+                it.copy(
+                    replanPreview = null,
+                    selectedReplanOptionId = null,
+                    rejectedReplanPairs = emptySet(),
+                    replanUserRestMode = false,
+                    lastReplanUndoOperationId = operationId,
+                    undoBanner = TodayUiPolicy.replaceUndoBanner(
+                        it.undoBanner,
+                        UndoBannerState(
+                            operationId = operationId,
+                            message = "已采用「${option.label}」",
+                            isReplan = true,
+                            createdAtMs = System.currentTimeMillis(),
+                        ),
+                    ),
+                )
+            }
+            refreshWeekShortfallsQuietly()
+        } else {
+            reportCommandProblem(result)
+        }
+    }
+
+    fun addTodayManualTask(
+        title: String,
+        domain: String,
+        startMin: Int,
+        durationMinutes: Int,
+        priority: Int = 3,
+    ) = launchQuietAction {
+        require(title.isNotBlank()) { "请输入事项标题" }
+        require(startMin in 0 until 24 * 60) { "开始时间无效" }
+        require(durationMinutes in 5..720) { "时长需在 5–720 分钟之间" }
+        val zone = ZoneId.systemDefault()
+        val startMs = LocalDate.now().atStartOfDay(zone).plusMinutes(startMin.toLong()).toInstant().toEpochMilli()
+        val endMs = startMs + durationMinutes * 60_000L
+        val item = requireRepository().createManualPlanItem(
+            title = title,
+            domain = domain,
+            startAtEpochMs = startMs,
+            endAtEpochMs = endMs,
+            priority = priority,
+        )
+        transient.update { it.copy(message = "已添加今日安排：${item.title}") }
+    }
+
+    private suspend fun recomputeReplan(resetRejections: Boolean) {
+        val repo = requireRepository()
+        replanJob?.cancel()
+        val job = viewModelScope.launch {
+            if (resetRejections) transient.update { it.copy(rejectedReplanPairs = emptySet()) }
+            transient.update { it.copy(replanComputing = true) }
+            try {
+                val snapshot = transient.value
+                val preview = withContext(Dispatchers.IO) {
+                    repo.previewReplanToday(
+                        userRestMode = snapshot.replanUserRestMode,
+                        rejectedPairs = transient.value.rejectedReplanPairs,
+                    )
+                }
+                transient.update { current ->
+                    val ready = preview.outcome as? PlanningOutcome.Ready
+                    val optionIds = ready?.let { listOf(it.primaryOption) + it.alternatives }
+                        ?.map(PlanOption::id)
+                        .orEmpty()
+                    current.copy(
+                        replanPreview = preview,
+                        selectedReplanOptionId = current.selectedReplanOptionId
+                            ?.takeIf { it in optionIds }
+                            ?: ready?.primaryOption?.id,
+                        weekShortfalls = if (ready != null) preview.weekShortfalls else current.weekShortfalls,
+                    )
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                transient.update { it.copy(message = userFacingMessage(error)) }
+            } finally {
+                transient.update { it.copy(replanComputing = false) }
+            }
+        }
+        replanJob = job
+        job.join()
+    }
+    // endregion
+
+    // region Stage 1: one-step execution & undo (zero dialogs, zero sliders)
+    fun completePlanItemOneTap(item: PlanItemEntity) = launchQuietAction {
+        val operationId = UUID.randomUUID().toString()
+        val result = requireRepository().completePlanItemOneTap(
+            itemId = item.id,
+            expectedVersion = item.version,
+            operationId = operationId,
+        )
+        handleUndoableResult(result, operationId, "已完成「${item.title}」")
+    }
+
+    fun partialPlanItem(item: PlanItemEntity, actualMinutes: Int) = launchQuietAction {
+        require(actualMinutes > 0) { "请选择实际完成时长" }
+        val operationId = UUID.randomUUID().toString()
+        val result = requireRepository().partialPlanItem(
+            itemId = item.id,
+            expectedVersion = item.version,
+            actualMinutes = actualMinutes,
+            operationId = operationId,
+        )
+        handleUndoableResult(result, operationId, "已记录「${item.title}」部分完成 $actualMinutes 分钟")
+    }
+
+    fun skipPlanItem(item: PlanItemEntity) = launchQuietAction {
+        val operationId = UUID.randomUUID().toString()
+        val result = requireRepository().skipPlanItem(
+            itemId = item.id,
+            expectedVersion = item.version,
+            operationId = operationId,
+        )
+        handleUndoableResult(result, operationId, "已跳过「${item.title}」，日历与提醒同步清理")
+    }
+
+    /** 1-tap postpone: applied immediately; the attribution chips are optional and non-blocking. */
+    fun postponePlanItem(item: PlanItemEntity) = launchQuietAction {
+        val operationId = UUID.randomUUID().toString()
+        val result = requireRepository().postponePlanItem(
+            itemId = item.id,
+            expectedVersion = item.version,
+            operationId = operationId,
+        )
+        if (result is CommandResult.Applied) {
+            val nowMs = System.currentTimeMillis()
+            transient.update {
+                it.copy(
+                    undoBanner = TodayUiPolicy.replaceUndoBanner(
+                        it.undoBanner,
+                        UndoBannerState(operationId, "已顺延「${item.title}」", isReplan = false, createdAtMs = nowMs),
+                    ),
+                    deferralBanner = DeferralBannerState(
+                        ledgerOperationId = operationId,
+                        itemTitle = item.title,
+                        createdAtMs = nowMs,
+                    ),
+                )
+            }
+        } else {
+            reportCommandProblem(result)
+        }
+    }
+
+    fun attachDeferralReason(ledgerOperationId: String, reason: String?) {
+        val banner = transient.value.deferralBanner
+        val resolved = if (banner?.ledgerOperationId == ledgerOperationId) {
+            TodayUiPolicy.resolveDeferralReason(banner, reason, System.currentTimeMillis())
+        } else {
+            reason
+        }
+        clearDeferralBanner(ledgerOperationId)
+        if (resolved == null) return
+        launchQuietAction {
+            val result = requireRepository().attachDeferralReason(ledgerOperationId, resolved)
+            if (result is CommandResult.Applied || result is CommandResult.AlreadyApplied) {
+                transient.update {
+                    it.copy(message = "已记下：${TodayUiPolicy.deferralReasonLabel(resolved) ?: resolved}")
+                }
+            } else {
+                reportCommandProblem(result)
+            }
+        }
+    }
+
+    fun clearDeferralBanner(ledgerOperationId: String? = null) = transient.update { current ->
+        if (ledgerOperationId == null || current.deferralBanner?.ledgerOperationId == ledgerOperationId) {
+            current.copy(deferralBanner = null)
+        } else {
+            current
+        }
+    }
+
+    fun clearUndoBanner(operationId: String? = null) = transient.update { current ->
+        if (operationId == null || current.undoBanner?.operationId == operationId) {
+            current.copy(undoBanner = null)
+        } else {
+            current
+        }
+    }
+
+    fun undoAction(targetOperationId: String) = launchQuietAction {
+        transient.update { current ->
+            current.copy(
+                undoBanner = current.undoBanner?.takeIf { it.operationId != targetOperationId },
+                deferralBanner = current.deferralBanner?.takeIf { it.ledgerOperationId != targetOperationId },
+            )
+        }
+        val result = withContext(Dispatchers.IO) { requireRepository().undoAction(targetOperationId) }
+        when (result) {
+            is CommandResult.Applied, is CommandResult.AlreadyApplied -> {
+                transient.update { current ->
+                    current.copy(
+                        lastReplanUndoOperationId = current.lastReplanUndoOperationId
+                            ?.takeIf { it != targetOperationId },
+                        message = "已撤销",
+                    )
+                }
+                refreshWeekShortfallsQuietly()
+            }
+            else -> reportCommandProblem(result)
+        }
+    }
+
+    private fun handleUndoableResult(result: CommandResult, operationId: String, message: String) {
+        if (result is CommandResult.Applied) {
+            transient.update {
+                it.copy(
+                    undoBanner = TodayUiPolicy.replaceUndoBanner(
+                        it.undoBanner,
+                        UndoBannerState(operationId, message, isReplan = false, createdAtMs = System.currentTimeMillis()),
+                    ),
+                )
+            }
+        } else {
+            reportCommandProblem(result)
+        }
+    }
+
+    private fun reportCommandProblem(result: CommandResult) {
+        val text = when (result) {
+            is CommandResult.Applied -> return
+            is CommandResult.AlreadyApplied -> "该操作已生效"
+            is CommandResult.RejectedStale -> result.message
+            is CommandResult.Failed -> result.message.ifBlank { "操作失败，请稍后重试" }
+        }
+        transient.update { it.copy(message = text) }
+    }
+    // endregion
+
+    // region Stage 1: goals / commitments / routine busy templates CRUD
+    fun upsertGoal(goal: LifeGoalEntity) = launchQuietAction {
+        require(goal.title.isNotBlank()) { "请输入目标名称" }
+        requireRepository().saveGoal(
+            goal.copy(
+                title = goal.title.trim(),
+                target = goal.target.trim(),
+                priority = goal.priority.coerceIn(1, 5),
+            ),
+        )
+        transient.update { it.copy(message = "目标已保存") }
+    }
+
+    fun updateGoalStatus(goalId: String, status: String) = launchQuietAction {
+        requireRepository().updateGoalStatus(goalId, status)
+        transient.update { it.copy(message = "目标状态：${TodayUiPolicy.goalStatusLabel(status)}") }
+    }
+
+    fun deleteGoal(goalId: String) = launchQuietAction {
+        requireRepository().deleteGoal(goalId)
+        transient.update { it.copy(message = "目标已删除") }
+    }
+
+    fun upsertCommitment(commitment: CommitmentEntity) = launchQuietAction {
+        require(commitment.title.isNotBlank()) { "请输入承诺名称" }
+        require(commitment.targetAmount > 0) { "目标量需大于 0" }
+        requireRepository().saveCommitment(commitment.copy(title = commitment.title.trim()))
+        transient.update { it.copy(message = "承诺已保存") }
+        refreshWeekShortfallsQuietly()
+    }
+
+    fun updateCommitmentStatus(commitmentId: String, status: String) = launchQuietAction {
+        requireRepository().updateCommitmentStatus(commitmentId, status)
+        transient.update { it.copy(message = "承诺状态：${TodayUiPolicy.commitmentStatusLabel(status)}") }
+        refreshWeekShortfallsQuietly()
+    }
+
+    fun deleteCommitment(commitmentId: String) = launchQuietAction {
+        requireRepository().deleteCommitment(commitmentId)
+        transient.update { it.copy(message = "承诺已删除") }
+        refreshWeekShortfallsQuietly()
+    }
+
+    fun upsertRoutineBusyTemplate(template: RoutineBusyTemplateEntity) {
+        val validation = TodayUiPolicy.validateRoutineTemplate(
+            dayOfWeekMask = template.dayOfWeekMask,
+            startMin = template.startMin,
+            endMin = template.endMin,
+            label = template.label,
+        )
+        when (validation) {
+            is BusyRangeValidation.Invalid -> transient.update { it.copy(message = validation.message) }
+            is BusyRangeValidation.Valid -> launchQuietAction {
+                requireRepository().saveRoutineBusyTemplate(
+                    template.copy(
+                        dayOfWeekMask = template.dayOfWeekMask and TodayUiPolicy.ALL_DAYS_MASK,
+                        startMin = validation.startMin,
+                        endMin = validation.endMin,
+                        label = validation.label,
+                    ),
+                )
+                transient.update { it.copy(message = "固定作息忙时已保存") }
+                refreshWeekShortfallsQuietly()
+            }
+        }
+    }
+
+    fun toggleRoutineBusyTemplate(id: String, enabled: Boolean) = launchQuietAction {
+        requireRepository().setRoutineBusyTemplateEnabled(id, enabled)
+        refreshWeekShortfallsQuietly()
+    }
+
+    fun deleteRoutineBusyTemplate(id: String) = launchQuietAction {
+        requireRepository().deleteRoutineBusyTemplate(id)
+        transient.update { it.copy(message = "固定作息忙时已删除") }
+        refreshWeekShortfallsQuietly()
+    }
+
+    private suspend fun refreshWeekShortfallsQuietly() {
+        val repo = currentRepositoryOrNull() ?: return
+        val shortfalls = withContext(Dispatchers.IO) {
+            runCatching { repo.analyzeCurrentWeekShortfalls() }.getOrNull()
+        } ?: return
+        transient.update { it.copy(weekShortfalls = shortfalls) }
+    }
+    // endregion
+
+    // region Stage 1: reminder dual insurance & outbox reconciliation
+    fun refreshReminderMode() {
+        val repo = currentRepositoryOrNull() ?: return
+        val mode = runCatching { repo.reminderDeliveryMode() }.getOrNull() ?: return
+        val fallback = runCatching { repo.isCalendarFallbackPreferred() }.getOrDefault(false)
+        transient.update { it.copy(reminderDeliveryMode = mode, calendarFallbackPreferred = fallback) }
+    }
+
+    fun setCalendarFallbackPreferred(enabled: Boolean) = launchQuietAction {
+        val summary = withContext(Dispatchers.IO) { requireRepository().setCalendarFallbackPreferred(enabled) }
+        transient.update {
+            it.copy(
+                outboxSummary = summary,
+                message = if (enabled) {
+                    "已切换日历兜底提醒，本地闹钟已全部撤销（零双响）"
+                } else {
+                    "已切回应用精确提醒"
+                },
+            )
+        }
+        refreshReminderMode()
+    }
+
+    fun retryOutboxReconciliation() = launchQuietAction {
+        val summary = withContext(Dispatchers.IO) { requireRepository().retryOutboxReconciliation() }
+        transient.update {
+            it.copy(
+                outboxSummary = summary,
+                message = if (summary.hasIssues) {
+                    "仍有 ${summary.needsPermissionCount + summary.failedCount} 项待同步" +
+                        (summary.lastError?.let { error -> "：$error" } ?: "")
+                } else {
+                    "同步完成（${summary.syncedCount} 项）"
+                },
+            )
+        }
+        refreshReminderMode()
+    }
+
+    fun createExactAlarmSettingsIntent(): Intent? =
+        currentRepositoryOrNull()?.let { repo -> runCatching { repo.createExactAlarmSettingsIntent() }.getOrNull() }
+    // endregion
+
+    private fun launchQuietAction(action: suspend () -> Unit) {
+        viewModelScope.launch {
+            try {
+                action()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                transient.update { state -> state.copy(message = userFacingMessage(error)) }
+            }
+        }
+    }
+
     private fun currentRepositoryOrNull(): AppRepository? =
         (app.bootstrapState.value as? DatabaseInitState.Ready)?.value
 
@@ -623,12 +1187,27 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val planItems: List<PlanItemEntity> = emptyList(),
     )
 
+    private data class CommitmentData(
+        val allGoals: List<LifeGoalEntity> = emptyList(),
+        val commitments: List<CommitmentEntity> = emptyList(),
+        val ledger: List<CompletionLedgerEntity> = emptyList(),
+        val weekProgress: Map<String, CommitmentProgress> = emptyMap(),
+    )
+
+    private data class BusyData(
+        val routineBusyTemplates: List<RoutineBusyTemplateEntity> = emptyList(),
+        val adHocBusyBlocks: List<AdHocBusyBlockEntity> = emptyList(),
+        val syncOutbox: List<SyncOutboxEntity> = emptyList(),
+    )
+
     private data class RepositorySnapshot(
         val databaseState: DatabaseInitState<AppRepository>,
         val repository: AppRepository? = null,
         val profileLoaded: Boolean = false,
         val personal: PersonalData = PersonalData(),
         val planning: PlanningData = PlanningData(),
+        val commitment: CommitmentData = CommitmentData(),
+        val busy: BusyData = BusyData(),
     )
 }
 

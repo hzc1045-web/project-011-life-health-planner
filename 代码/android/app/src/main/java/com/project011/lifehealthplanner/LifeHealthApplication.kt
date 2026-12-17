@@ -7,6 +7,7 @@ import com.project011.lifehealthplanner.data.local.AppDatabase
 import com.project011.lifehealthplanner.data.local.DatabaseBootstrapController
 import com.project011.lifehealthplanner.data.local.DatabaseInitState
 import com.project011.lifehealthplanner.health.HealthConnectManager
+import com.project011.lifehealthplanner.notifications.ReminderRescheduleHook
 import com.project011.lifehealthplanner.notifications.ReminderWorker
 import com.project011.lifehealthplanner.security.AndroidDeviceCredentialChecker
 import com.project011.lifehealthplanner.security.AppLockController
@@ -16,6 +17,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 
 class LifeHealthApplication : Application() {
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -48,6 +50,13 @@ class LifeHealthApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         appLockController.attachToProcessLifecycle()
+        ReminderRescheduleHook.register { _, _ ->
+            databaseBootstrapController.startIfNeeded()
+            val terminalState = bootstrapState.first { it !is DatabaseInitState.Opening }
+            if (terminalState is DatabaseInitState.Ready) {
+                terminalState.value.rescheduleExactRemindersAfterSystemEvent()
+            }
+        }
         databaseBootstrapController.startIfNeeded()
         runCatching { ReminderWorker.createChannel(this) }
         runCatching { ReminderWorker.scheduleDailyReview(this) }
