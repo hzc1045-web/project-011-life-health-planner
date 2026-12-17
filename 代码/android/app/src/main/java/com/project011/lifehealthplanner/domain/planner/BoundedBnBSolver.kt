@@ -202,20 +202,47 @@ object BoundedBnBSolver {
             val task = eligible[idx]
             computeTaskJ1(task, context.scarcityBoostByTaskId[task.id] ?: 1.0)
         }
+        val durArr = IntArray(n) { eligible[it].estimatedMinutes }
+        val costArr = DoubleArray(n) { eligible[it].estimatedCost }
+        val wasPrevArr = BooleanArray(n) { eligible[it].wasInPreviousPlan }
+        val prevStartArr = IntArray(n) { eligible[it].previousStartMin ?: -1 }
+        val splittableArr = BooleanArray(n) { eligible[it].splittable }
+        val minChunkArr = IntArray(n) { effectiveMinChunk(eligible[it]) }
+        val maxChunksArr = IntArray(n) { eligible[it].maxChunks }
+        val energyDemandVal = DoubleArray(n) { eligible[it].energyDemand.numericLevel() }
+        val prefSlotArr = Array(n) { eligible[it].preferredSlot }
+
+        val winStartArr = IntArray(wCount) { windows[it].startMin }
+        val winEndArr = IntArray(wCount) { windows[it].endMin }
+        val winDurArr = IntArray(wCount) { windows[it].durationMinutes }
+
+        // Precompute exact pairwise transition buffers once (zero string/enum calls inside DFS)
+        val bufferMatrix = IntArray(n * n)
+        for (a in 0 until n) {
+            val ta = eligible[a]
+            val rowOff = a * n
+            for (b in 0 until n) {
+                bufferMatrix[rowOff + b] = TransitionBufferPolicy.bufferMinutes(ta, eligible[b])
+            }
+        }
 
         // Pre-sort task indices by fractional knapsack density (j1 / duration) descending
         val densityOrder = (0 until n).sortedWith(
-            compareByDescending<Int> { j1Values[it] / eligible[it].estimatedMinutes.toDouble() }
+            compareByDescending<Int> { j1Values[it] / durArr[it].toDouble() }
                 .thenByDescending { j1Values[it] }
                 .thenBy { it },
         ).toIntArray()
 
-        // Precompute rejected window bitset/boolean table per task
+        // Precompute rejected window table and same-window flags per (task, window)
         val rejectedWin = Array(n) { tIdx ->
             val taskId = eligible[tIdx].id
             BooleanArray(wCount) { wIdx ->
                 RejectedAssignment(taskId, windows[wIdx].windowId) in context.rejectedPairs
             }
+        }
+        val sameWindowMat = Array(n) { tIdx ->
+            val task = eligible[tIdx]
+            BooleanArray(wCount) { wIdx -> isSameWindow(task, windows[wIdx]) }
         }
 
         // Precompute max possible positive J3 per (task, window)
@@ -226,10 +253,17 @@ object BoundedBnBSolver {
             }
         }
 
-        // Precompute predecessor indices within eligible list (only predecessors inside eligible)
+        // Precompute predecessor & successor indices within eligible list
         val predIndices = Array(n) { tIdx ->
             eligible[tIdx].dependsOn.mapNotNull { depId -> taskIndexById[depId] }.toIntArray()
         }
+        val succBuilders = Array(n) { mutableListOf<Int>() }
+        for (tIdx in 0 until n) {
+            for (p in predIndices[tIdx]) {
+                succBuilders[p].add(tIdx)
+            }
+        }
+        val succIndices = Array(n) { succBuilders[it].toIntArray() }
         val fixedDepMinStart = IntArray(n) { tIdx ->
             var maxEnd = 0
             for (depId in eligible[tIdx].dependsOn) {
@@ -238,45 +272,186 @@ object BoundedBnBSolver {
             }
             maxEnd
         }
+        val hasAnyDeps = predIndices.any { it.isNotEmpty() } || fixedDepMinStart.any { it > 0 }
+        val hasAnyPrevTasks = wasPrevArr.any { it }
 
         // Precompute base penalty for already-blocked previous-plan tasks
         val blockedPrevPenalty = replannableAll
             .filter { it.id in context.blockedReasons && it.wasInPreviousPlan }
             .size * 3.0
 
-        // Mutable search state
-        val windowEntries = Array(wCount) { mutableListOf<ChunkEntry>() }
-        val windowLayouts = arrayOfNulls<WindowLayoutResult>(wCount)
+        val budgetLimit = context.budgetRemaining
+        val energyProfile = context.energyProfile
+
+        // Primitive zero-allocation search state per window
+        val maxWinSlots = n + 2
+        val winCount = IntArray(wCount)
+        val winTaskIdx = Array(wCount) { IntArray(maxWinSlots) }
+        val winDur = Array(wCount) { IntArray(maxWinSlots) }
+        val winChunkIdx = Array(wCount) { IntArray(maxWinSlots) }
+        val winTotalChunks = Array(wCount) { IntArray(maxWinSlots) }
+        val winStarts = Array(wCount) { IntArray(maxWinSlots) }
+        val winEnds = Array(wCount) { IntArray(maxWinSlots) }
+        val winSlivers = IntArray(wCount)
+        val winPosJ3 = DoubleArray(wCount)
         val windowUsedTaskMinutes = IntArray(wCount)
+
         val scheduledFlag = BooleanArray(n)
         val taskEndMin = IntArray(n) { -1 }
+        val taskFirstStart = IntArray(n) { -1 }
         val taskMaxJ3Assigned = DoubleArray(n)
 
-        // Best incumbent initialized to empty schedule (or NEG_INFINITY until first leaf)
+        // Reusable scratch buffers (zero heap allocations inside hot loops)
+        val canFit = BooleanArray(n)
+        val taskBestRemJ3 = DoubleArray(n)
+        val fitDensityIdx = IntArray(n)
+        val fitJ3Idx = IntArray(n)
+        val depMinStartBuf = IntArray(n)
+        val depMaxEndBuf = IntArray(n)
+
+        val candT = IntArray(maxWinSlots)
+        val candD = IntArray(maxWinSlots)
+        val candCI = IntArray(maxWinSlots)
+        val candTC = IntArray(maxWinSlots)
+        val esBuf = IntArray(maxWinSlots)
+        val lsBuf = IntArray(maxWinSlots)
+        val stBuf = IntArray(maxWinSlots)
+        val enBuf = IntArray(maxWinSlots)
+        val maxEndBuf = IntArray(maxWinSlots)
+
+        val bestCandT = IntArray(maxWinSlots)
+        val bestCandD = IntArray(maxWinSlots)
+        val bestCandCI = IntArray(maxWinSlots)
+        val bestCandTC = IntArray(maxWinSlots)
+        val bestCandSt = IntArray(maxWinSlots)
+        val bestCandEn = IntArray(maxWinSlots)
+
+        // Per-depth save buffers for single-window undo and split undo (max depth <= n)
+        val singleWinOrderByDepth = Array(n) { IntArray(wCount) }
+        val singleWinScoreByDepth = Array(n) { DoubleArray(wCount) }
+        val singleSaveT = Array(n) { IntArray(maxWinSlots) }
+        val singleSaveD = Array(n) { IntArray(maxWinSlots) }
+        val singleSaveCI = Array(n) { IntArray(maxWinSlots) }
+        val singleSaveTC = Array(n) { IntArray(maxWinSlots) }
+        val singleSaveSt = Array(n) { IntArray(maxWinSlots) }
+        val singleSaveEn = Array(n) { IntArray(maxWinSlots) }
+        val singleSaveTaskEnd = Array(n) { IntArray(maxWinSlots) }
+        val singleSaveTaskFirstStart = Array(n) { IntArray(maxWinSlots) }
+
+        val leafFirstStart = IntArray(n)
+        val leafFirstWin = IntArray(n)
+        val leafChunkCount = IntArray(n)
+
+        // Best incumbent initialized to NEG_INFINITY until first leaf
         var bestScore = LexicographicScore.NEG_INFINITY
         var bestBlocks: List<ScheduledBlock> = emptyList()
         var bestScheduledIds: Set<String> = emptySet()
 
         var exploredNodes = 0
         var budgetExceeded = false
+        var totalRemainingWinMin = 0
+        for (w in 0 until wCount) totalRemainingWinMin += winDurArr[w]
+
+        fun blockPosJ3Fast(tIdx: Int, startMin: Int, chunkDur: Int): Double {
+            val weight = chunkDur.toDouble() / durArr[tIdx].toDouble()
+            val energyFit = (1.0 - abs(energyDemandVal[tIdx] - energyProfile.levelAt(startMin)))
+                .coerceIn(0.0, 1.0)
+            val pref = prefSlotArr[tIdx]
+            val prefMatch = when (pref) {
+                SlotPreference.ANY -> 0.5
+                else -> if (SlotPreference.fromMinuteOfDay(startMin) == pref) 1.0 else 0.0
+            }
+            return (0.6 * energyFit + 0.5 * prefMatch) * weight
+        }
+
+        fun evaluateCurrentFast(): LexicographicScore {
+            var totalSlivers = 0
+            var totalPosJ3 = 0.0
+            for (i in 0 until n) {
+                leafFirstStart[i] = Int.MAX_VALUE
+                leafFirstWin[i] = -1
+                leafChunkCount[i] = 0
+            }
+            for (w in 0 until wCount) {
+                val cnt = winCount[w]
+                if (cnt == 0) continue
+                totalSlivers += winSlivers[w]
+                totalPosJ3 += winPosJ3[w]
+                val wT = winTaskIdx[w]
+                val wSt = winStarts[w]
+                for (k in 0 until cnt) {
+                    val t = wT[k]
+                    leafChunkCount[t]++
+                    val s = wSt[k]
+                    if (s < leafFirstStart[t]) {
+                        leafFirstStart[t] = s
+                        leafFirstWin[t] = w
+                    }
+                }
+            }
+
+            var j1 = 0.0
+            var j2 = -blockedPrevPenalty
+            var j3 = totalPosJ3 - SLIVER_PENALTY * totalSlivers
+
+            for (i in 0 until n) {
+                val chunks = leafChunkCount[i]
+                if (chunks == 0) {
+                    if (wasPrevArr[i]) j2 -= 3.0
+                } else {
+                    j1 += j1Values[i]
+                    if (wasPrevArr[i]) {
+                        val fw = leafFirstWin[i]
+                        val sameWin = chunks == 1 && fw >= 0 && sameWindowMat[i][fw]
+                        val windowPenalty = if (sameWin) 0.0 else 1.0
+                        val ps = prevStartArr[i]
+                        val deltaMin = if (ps >= 0) abs(leafFirstStart[i] - ps) else 0
+                        j2 -= (windowPenalty + 0.25 * (deltaMin / 60.0))
+                    }
+                    if (chunks > 1) {
+                        j3 -= SPLIT_PENALTY * (chunks - 1)
+                    }
+                }
+            }
+
+            return if (!context.stabilityFirst) {
+                LexicographicScore(j1, j2, j3)
+            } else {
+                LexicographicScore(j2, j1, j3)
+            }
+        }
 
         fun recordLeaf() {
-            val score = evaluateSchedule(
-                allTasks = replannableAll,
-                windowLayouts = windowLayouts,
-                windows = windows,
-                scarcityBoostByTaskId = context.scarcityBoostByTaskId,
-                energyProfile = context.energyProfile,
-                stabilityFirst = context.stabilityFirst,
-            )
+            val score = evaluateCurrentFast()
             if (score > bestScore) {
                 bestScore = score
-                val blocks = mutableListOf<ScheduledBlock>()
-                val schedIds = LinkedHashSet<String>()
+                val blocks = ArrayList<ScheduledBlock>(n + 2)
+                val schedIds = LinkedHashSet<String>(n * 2)
                 for (w in 0 until wCount) {
-                    val layout = windowLayouts[w] ?: continue
-                    blocks += layout.blocks
-                    layout.blocks.forEach { schedIds += it.taskId }
+                    val cnt = winCount[w]
+                    if (cnt == 0) continue
+                    val window = windows[w]
+                    val wT = winTaskIdx[w]
+                    val wSt = winStarts[w]
+                    val wEn = winEnds[w]
+                    val wCI = winChunkIdx[w]
+                    val wTC = winTotalChunks[w]
+                    for (k in 0 until cnt) {
+                        val t = eligible[wT[k]]
+                        schedIds += t.id
+                        blocks += ScheduledBlock(
+                            taskId = t.id,
+                            commitmentId = t.commitmentId,
+                            title = t.title,
+                            domain = t.domain,
+                            windowId = window.windowId,
+                            logicalDate = window.logicalDate,
+                            startMin = wSt[k],
+                            endMin = wEn[k],
+                            chunkIndex = wCI[k],
+                            totalChunks = wTC[k],
+                        )
+                    }
                 }
                 blocks.sortWith(compareBy<ScheduledBlock> { it.startMin }.thenBy { it.endMin }.thenBy { it.taskId })
                 bestBlocks = blocks
@@ -286,213 +461,516 @@ object BoundedBnBSolver {
 
         fun checkBudget(): Boolean {
             if (budgetExceeded) return true
-            if (exploredNodes >= nodeBudget || ((exploredNodes and 31) == 0 && System.nanoTime() >= deadlineNs)) {
+            if (exploredNodes >= nodeBudget || ((exploredNodes and 63) == 0 && System.nanoTime() >= deadlineNs)) {
                 budgetExceeded = true
-                // Capture current valid partial schedule so timeout never loses incumbent progress
                 recordLeaf()
                 return true
             }
             return false
         }
 
-        fun totalRemainingWindowMinutes(): Int {
-            var sum = 0
-            for (w in 0 until wCount) {
-                val rem = windows[w].durationMinutes - windowUsedTaskMinutes[w]
-                if (rem > 0) sum += rem
-            }
-            return sum
-        }
-
-        fun computeUpperBounds(
-            fromIdx: Int,
-            currentMinutes: Int,
-            currentCost: Double,
-            currentSplits: Int,
-        ): Pair<Double, Double> {
-            val remLoad = context.loadCap - currentMinutes
-            val remWinTotal = totalRemainingWindowMinutes()
-            var capLeft = minOf(remLoad, remWinTotal)
-            if (capLeft <= 0) {
-                var assignedJ3 = 0.0
-                for (i in 0 until fromIdx) {
-                    if (scheduledFlag[i]) assignedJ3 += taskMaxJ3Assigned[i]
-                }
-                return 0.0 to (assignedJ3 - SPLIT_PENALTY * currentSplits)
-            }
-
-            // Determine eligible remaining tasks via forward check
-            val canFit = BooleanArray(n)
-            val taskBestRemJ3 = DoubleArray(n)
-            for (k in fromIdx until n) {
-                val t = eligible[k]
-                if (t.estimatedMinutes > capLeft) continue
-                if (context.budgetRemaining != null && currentCost + t.estimatedCost > context.budgetRemaining + 1e-9) {
-                    continue
-                }
-                // Check dependencies: any already-decided predecessor that was skipped blocks k
-                var depOk = true
-                for (p in predIndices[k]) {
-                    if (p < fromIdx && !scheduledFlag[p]) {
-                        depOk = false
+        // Exact 0/1 discrete knapsack over fitDensityIdx[0 until fitCount] for tight admissible J1 bound
+        fun exactKnapsackJ1(
+            fitCount: Int,
+            cap: Int,
+            remBudget: Double,
+        ): Double {
+            if (fitCount == 0 || cap <= 0) return 0.0
+            var bestVal = 0.0
+            fun ksDfs(pos: Int, accVal: Double, remCap: Int, remBud: Double) {
+                if (accVal > bestVal) bestVal = accVal
+                if (pos == fitCount || remCap <= 0) return
+                // Fractional upper bound from pos onward
+                var fracUb = accVal
+                var c = remCap
+                for (p in pos until fitCount) {
+                    val t = fitDensityIdx[p]
+                    val d = durArr[t]
+                    if (budgetLimit != null && costArr[t] > remBud + 1e-9) continue
+                    if (d <= c) {
+                        fracUb += j1Values[t]
+                        c -= d
+                        if (c == 0) break
+                    } else {
+                        fracUb += j1Values[t] * (c.toDouble() / d.toDouble())
                         break
                     }
                 }
-                if (!depOk) continue
+                if (fracUb <= bestVal + LexicographicScore.EPSILON) return
 
-                // Check window capacity availability
-                var maxSingleRem = 0
-                var sumSplitRem = 0
-                var bestPosJ3 = Double.NEGATIVE_INFINITY
-                val minChunk = effectiveMinChunk(t)
-                for (w in 0 until wCount) {
-                    if (rejectedWin[k][w]) continue
-                    val rem = windows[w].durationMinutes - windowUsedTaskMinutes[w]
-                    if (rem > maxSingleRem) maxSingleRem = rem
-                    if (t.splittable && rem >= minChunk) {
-                        sumSplitRem += rem
-                        if (maxWindowJ3[k][w] > bestPosJ3) bestPosJ3 = maxWindowJ3[k][w]
-                    } else if (!t.splittable && rem >= t.estimatedMinutes) {
-                        if (maxWindowJ3[k][w] > bestPosJ3) bestPosJ3 = maxWindowJ3[k][w]
-                    }
+                val t = fitDensityIdx[pos]
+                val d = durArr[t]
+                val cost = costArr[t]
+                if (d <= remCap && (budgetLimit == null || cost <= remBud + 1e-9)) {
+                    ksDfs(pos + 1, accVal + j1Values[t], remCap - d, remBud - cost)
                 }
-                val fitsSingle = maxSingleRem >= t.estimatedMinutes
-                val fitsSplit = t.splittable && t.maxChunks >= 2 &&
-                    t.estimatedMinutes >= 2 * minChunk && sumSplitRem >= t.estimatedMinutes
-                if (fitsSingle || fitsSplit) {
-                    canFit[k] = true
-                    val splitDeduct = if (!fitsSingle) SPLIT_PENALTY else 0.0
-                    taskBestRemJ3[k] = (if (bestPosJ3.isFinite()) bestPosJ3 else 1.1) - splitDeduct
-                }
+                ksDfs(pos + 1, accVal, remCap, remBud)
             }
+            ksDfs(0, 0.0, cap, remBudget)
+            return bestVal
+        }
 
-            // Fractional knapsack upper bound for J1
-            var ubJ1 = 0.0
-            for (k in densityOrder) {
-                if (k < fromIdx || !canFit[k]) continue
-                val dur = eligible[k].estimatedMinutes
-                if (dur <= capLeft) {
-                    ubJ1 += j1Values[k]
-                    capLeft -= dur
-                    if (capLeft == 0) break
-                } else {
-                    ubJ1 += j1Values[k] * (capLeft.toDouble() / dur.toDouble())
-                    break
-                }
-            }
-
-            // Admissible J3 upper bound
+        // Fractional knapsack upper bound for remaining positive J3 respecting capLeft
+        fun computeUpperBoundJ3(
+            fromIdx: Int,
+            fitCount: Int,
+            capLeft: Int,
+            currentSplits: Int,
+        ): Double {
             var ubJ3 = -SPLIT_PENALTY * currentSplits
             for (i in 0 until fromIdx) {
                 if (scheduledFlag[i]) ubJ3 += taskMaxJ3Assigned[i]
             }
-            for (k in fromIdx until n) {
-                if (canFit[k] && taskBestRemJ3[k] > 0.0) {
-                    ubJ3 += taskBestRemJ3[k]
+            if (fitCount == 0 || capLeft <= 0) return ubJ3
+            var j3Count = 0
+            for (p in 0 until fitCount) {
+                val t = fitDensityIdx[p]
+                if (taskBestRemJ3[t] > 0.0) {
+                    fitJ3Idx[j3Count++] = t
                 }
             }
-            return ubJ1 to ubJ3
+            if (j3Count == 0) return ubJ3
+            // Insertion sort tiny array by positive J3 / dur descending
+            for (i in 1 until j3Count) {
+                val key = fitJ3Idx[i]
+                val keyDens = taskBestRemJ3[key] / durArr[key].toDouble()
+                var j = i - 1
+                while (j >= 0 && (taskBestRemJ3[fitJ3Idx[j]] / durArr[fitJ3Idx[j]].toDouble()) < keyDens) {
+                    fitJ3Idx[j + 1] = fitJ3Idx[j]
+                    j--
+                }
+                fitJ3Idx[j + 1] = key
+            }
+            var rem = capLeft
+            for (i in 0 until j3Count) {
+                val t = fitJ3Idx[i]
+                val d = durArr[t]
+                if (d <= rem) {
+                    ubJ3 += taskBestRemJ3[t]
+                    rem -= d
+                    if (rem == 0) break
+                } else {
+                    ubJ3 += taskBestRemJ3[t] * (rem.toDouble() / d.toDouble())
+                    break
+                }
+            }
+            return ubJ3
         }
 
-        fun buildCurrentDepMinStarts(): Map<String, Int> {
-            val map = HashMap<String, Int>(n)
-            for (i in 0 until n) {
-                var req = fixedDepMinStart[i]
-                for (p in predIndices[i]) {
-                    if (scheduledFlag[p] && taskEndMin[p] > req) {
-                        req = taskEndMin[p]
+        fun shouldPruneNode(
+            fromIdx: Int,
+            currentJ1: Double,
+            currentJ2: Double,
+            currentMinutes: Int,
+            currentCost: Double,
+            currentSplits: Int,
+            extraSplits: Int = 0,
+            extraJ2Penalty: Double = 0.0,
+        ): Boolean {
+            if (bestScore.j1 <= Double.NEGATIVE_INFINITY) return false
+            val remLoad = context.loadCap - currentMinutes
+            val capLeft = minOf(remLoad, totalRemainingWinMin)
+            val remBudget = if (budgetLimit != null) budgetLimit - currentCost else Double.POSITIVE_INFINITY
+
+            var fitCount = 0
+            var sumFitDur = 0
+            var sumFitCost = 0.0
+            var sumFitJ1 = 0.0
+            var guaranteedRemJ2Penalty = 0.0
+
+            if (capLeft > 0) {
+                for (k in fromIdx until n) {
+                    canFit[k] = false
+                    val dur = durArr[k]
+                    if (dur > capLeft) {
+                        if (wasPrevArr[k]) guaranteedRemJ2Penalty += 3.0
+                        continue
                     }
-                }
-                if (req > 0) map[eligible[i].id] = req
-            }
-            return map
-        }
-
-        fun buildCurrentDependentMaxEnds(): Map<String, Int> {
-            // For any task p already placed, if any dependent child c is ALREADY placed,
-            // p must finish <= earliest startMin of c.
-            // Because we traverse in topological order, no dependent c of p is placed before p;
-            // however an unrelated task placed later in p's window could shift p if we don't clamp p.
-            val maxEnd = HashMap<String, Int>()
-            for (w in 0 until wCount) {
-                val layout = windowLayouts[w] ?: continue
-                for (block in layout.blocks) {
-                    val idx = taskIndexById[block.taskId] ?: continue
-                    for (p in predIndices[idx]) {
-                        val predId = eligible[p].id
-                        val cur = maxEnd[predId]
-                        if (cur == null || block.startMin < cur) {
-                            maxEnd[predId] = block.startMin
+                    if (budgetLimit != null && costArr[k] > remBudget + 1e-9) {
+                        if (wasPrevArr[k]) guaranteedRemJ2Penalty += 3.0
+                        continue
+                    }
+                    if (hasAnyDeps) {
+                        var depOk = true
+                        for (p in predIndices[k]) {
+                            if (p < fromIdx && !scheduledFlag[p]) {
+                                depOk = false
+                                break
+                            }
+                        }
+                        if (!depOk) {
+                            if (wasPrevArr[k]) guaranteedRemJ2Penalty += 3.0
+                            continue
                         }
                     }
+
+                    var maxSingleRem = 0
+                    var sumSplitRem = 0
+                    var bestPosJ3 = Double.NEGATIVE_INFINITY
+                    var sameWinCanFit = false
+                    val isSplit = splittableArr[k]
+                    val minChunk = minChunkArr[k]
+                    val rej = rejectedWin[k]
+                    val mJ3 = maxWindowJ3[k]
+                    val sameW = sameWindowMat[k]
+                    val isPrev = wasPrevArr[k]
+
+                    for (w in 0 until wCount) {
+                        if (rej[w]) continue
+                        val rem = winDurArr[w] - windowUsedTaskMinutes[w]
+                        if (rem > maxSingleRem) maxSingleRem = rem
+                        if (rem >= dur) {
+                            if (isPrev && sameW[w]) sameWinCanFit = true
+                            if (mJ3[w] > bestPosJ3) bestPosJ3 = mJ3[w]
+                        } else if (isSplit && rem >= minChunk) {
+                            if (mJ3[w] > bestPosJ3) bestPosJ3 = mJ3[w]
+                        }
+                        if (isSplit && rem >= minChunk) {
+                            sumSplitRem += rem
+                        }
+                    }
+                    val fitsSingle = maxSingleRem >= dur
+                    val fitsSplit = isSplit && maxChunksArr[k] >= 2 &&
+                        dur >= 2 * minChunk && sumSplitRem >= dur
+                    if (fitsSingle || fitsSplit) {
+                        canFit[k] = true
+                        sumFitDur += dur
+                        sumFitCost += costArr[k]
+                        sumFitJ1 += j1Values[k]
+                        val splitDeduct = if (!fitsSingle) SPLIT_PENALTY else 0.0
+                        taskBestRemJ3[k] = (if (bestPosJ3.isFinite()) bestPosJ3 else 1.1) - splitDeduct
+                        if (isPrev && !sameWinCanFit) {
+                            guaranteedRemJ2Penalty += 1.0
+                        }
+                    } else if (isPrev) {
+                        guaranteedRemJ2Penalty += 3.0
+                    }
+                }
+                for (k in densityOrder) {
+                    if (k >= fromIdx && canFit[k]) {
+                        fitDensityIdx[fitCount++] = k
+                    }
+                }
+            } else if (hasAnyPrevTasks) {
+                for (k in fromIdx until n) {
+                    if (wasPrevArr[k]) guaranteedRemJ2Penalty += 3.0
                 }
             }
-            return maxEnd
-        }
 
-        fun tryInsertIntoWindow(
-            wIdx: Int,
-            entry: ChunkEntry,
-            depMinStarts: Map<String, Int>,
-            depMaxEnds: Map<String, Int>,
-        ): WindowLayoutResult? {
-            val window = windows[wIdx]
-            val existing = windowEntries[wIdx]
-            if (windowUsedTaskMinutes[wIdx] + entry.durationMinutes > window.durationMinutes) {
-                return null
+            val ubJ1 = when {
+                fitCount == 0 -> 0.0
+                sumFitDur <= capLeft && (budgetLimit == null || sumFitCost <= remBudget + 1e-9) -> sumFitJ1
+                fitCount <= 12 -> exactKnapsackJ1(fitCount, capLeft, remBudget)
+                else -> {
+                    var frac = 0.0
+                    var c = capLeft
+                    for (p in 0 until fitCount) {
+                        val k = fitDensityIdx[p]
+                        val d = durArr[k]
+                        if (d <= c) {
+                            frac += j1Values[k]
+                            c -= d
+                            if (c == 0) break
+                        } else {
+                            frac += j1Values[k] * (c.toDouble() / d.toDouble())
+                            break
+                        }
+                    }
+                    frac
+                }
             }
 
-            var bestLayout: WindowLayoutResult? = null
+            val maxPossibleJ1 = currentJ1 + ubJ1
+            val ubJ2 = currentJ2 - guaranteedRemJ2Penalty - extraJ2Penalty
+
+            if (!context.stabilityFirst) {
+                if (maxPossibleJ1 < bestScore.j1 - LexicographicScore.EPSILON) return true
+                if (abs(maxPossibleJ1 - bestScore.j1) <= LexicographicScore.EPSILON) {
+                    if (ubJ2 < bestScore.j2 - LexicographicScore.EPSILON) return true
+                    if (abs(ubJ2 - bestScore.j2) <= LexicographicScore.EPSILON) {
+                        val ubJ3 = computeUpperBoundJ3(fromIdx, fitCount, capLeft, currentSplits + extraSplits)
+                        if (ubJ3 < bestScore.j3 - LexicographicScore.EPSILON) return true
+                    }
+                }
+            } else {
+                if (ubJ2 < bestScore.j1 - LexicographicScore.EPSILON) return true
+                if (abs(ubJ2 - bestScore.j1) <= LexicographicScore.EPSILON &&
+                    maxPossibleJ1 < bestScore.j2 - LexicographicScore.EPSILON
+                ) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        fun refreshDepBoundsForWindow(wIdx: Int, extraTaskIdx: Int, extraMinStart: Int) {
+            if (!hasAnyDeps) return
+            val wT = winTaskIdx[wIdx]
+            val cnt = winCount[wIdx]
+            // Populate depMinStartBuf & depMaxEndBuf only for tasks present in window wIdx plus extraTaskIdx
+            fun computeBoundsFor(t: Int) {
+                var minS = fixedDepMinStart[t]
+                for (p in predIndices[t]) {
+                    if (scheduledFlag[p] && taskEndMin[p] > minS) {
+                        minS = taskEndMin[p]
+                    }
+                }
+                depMinStartBuf[t] = minS
+                var maxE = MINUTES_PER_DAY
+                for (c in succIndices[t]) {
+                    if (scheduledFlag[c] && taskFirstStart[c] >= 0 && taskFirstStart[c] < maxE) {
+                        maxE = taskFirstStart[c]
+                    }
+                }
+                depMaxEndBuf[t] = maxE
+            }
+            for (k in 0 until cnt) computeBoundsFor(wT[k])
+            computeBoundsFor(extraTaskIdx)
+            if (extraMinStart > depMinStartBuf[extraTaskIdx]) {
+                depMinStartBuf[extraTaskIdx] = extraMinStart
+            }
+        }
+
+        var lastInsertSlivers = 0
+        var lastInsertPosJ3 = 0.0
+        var lastInsertPlacedStart = 0
+        var lastInsertPlacedEnd = 0
+
+        /**
+         * Zero-allocation window insertion test: evaluates every insertion position and stores
+         * the winning layout in `bestCand*` scratch arrays + `lastInsert*` scalars.
+         * Returns `true` if a feasible layout exists.
+         */
+        fun tryInsertIntoWindowFast(
+            wIdx: Int,
+            tIdx: Int,
+            dur: Int,
+            chunkIndex: Int,
+            totalChunks: Int,
+            extraMinStart: Int,
+        ): Boolean {
+            val wStart = winStartArr[wIdx]
+            val wEnd = winEndArr[wIdx]
+            val oldLen = winCount[wIdx]
+            if (windowUsedTaskMinutes[wIdx] + dur > winDurArr[wIdx]) return false
+
+            if (hasAnyDeps) {
+                refreshDepBoundsForWindow(wIdx, tIdx, extraMinStart)
+            }
+
+            // Ultra-fast empty-window path (single chunk, no loops)
+            if (oldLen == 0) {
+                val depMin = if (hasAnyDeps) depMinStartBuf[tIdx] else extraMinStart
+                val low = maxOf(wStart, depMin)
+                val maxEnd = if (hasAnyDeps) minOf(wEnd, depMaxEndBuf[tIdx]) else wEnd
+                val high = maxEnd - dur
+                if (low > high) return false
+
+                val ps = prevStartArr[tIdx]
+                val chosenStart = if (wasPrevArr[tIdx] && ps >= 0 && totalChunks == 1) {
+                    ps.coerceIn(low, high)
+                } else {
+                    low
+                }
+                val chosenEnd = chosenStart + dur
+                var slivers = 0
+                val headGap = chosenStart - wStart
+                if (headGap in 1 until SLIVER_THRESHOLD_MINUTES) slivers++
+                val tailGap = wEnd - chosenEnd
+                if (tailGap in 1 until SLIVER_THRESHOLD_MINUTES) slivers++
+
+                bestCandT[0] = tIdx
+                bestCandD[0] = dur
+                bestCandCI[0] = chunkIndex
+                bestCandTC[0] = totalChunks
+                bestCandSt[0] = chosenStart
+                bestCandEn[0] = chosenEnd
+                lastInsertSlivers = slivers
+                lastInsertPosJ3 = blockPosJ3Fast(tIdx, chosenStart, dur)
+                lastInsertPlacedStart = chosenStart
+                lastInsertPlacedEnd = chosenEnd
+                return true
+            }
+
+            val m = oldLen + 1
+            val wT = winTaskIdx[wIdx]
+            val wD = winDur[wIdx]
+            val wCI = winChunkIdx[wIdx]
+            val wTC = winTotalChunks[wIdx]
+
+            var found = false
             var bestLocalJ2 = Double.NEGATIVE_INFINITY
             var bestLocalJ3 = Double.NEGATIVE_INFINITY
 
-            // Try inserting at every position from end to start (handles asymmetric transition buffers!)
-            for (pos in existing.size downTo 0) {
-                val candidateEntries = ArrayList<ChunkEntry>(existing.size + 1)
-                for (i in 0 until pos) candidateEntries += existing[i]
-                candidateEntries += entry
-                for (i in pos until existing.size) candidateEntries += existing[i]
-
-                val layout = layoutWindow(
-                    window = window,
-                    entries = candidateEntries,
-                    depMinStartByTaskId = depMinStarts,
-                    depMaxEndByTaskId = depMaxEnds,
-                ) ?: continue
-
-                // Score local layout to prefer zero perturbation + lower slivers + better slot match
-                var localJ2 = 0.0
-                var localJ3 = -SLIVER_PENALTY * layout.sliverCount
-                for (block in layout.blocks) {
-                    val t = candidateEntries.first { it.task.id == block.taskId && it.chunkIndex == block.chunkIndex }.task
-                    if (t.wasInPreviousPlan && t.previousStartMin != null && block.totalChunks == 1) {
-                        localJ2 -= 0.25 * (abs(block.startMin - t.previousStartMin) / 60.0)
-                    }
-                    localJ3 += blockPositiveJ3(t, block, context.energyProfile)
+            for (pos in oldLen downTo 0) {
+                var dst = 0
+                for (i in 0 until pos) {
+                    candT[dst] = wT[i]
+                    candD[dst] = wD[i]
+                    candCI[dst] = wCI[i]
+                    candTC[dst] = wTC[i]
+                    dst++
+                }
+                candT[dst] = tIdx
+                candD[dst] = dur
+                candCI[dst] = chunkIndex
+                candTC[dst] = totalChunks
+                dst++
+                for (i in pos until oldLen) {
+                    candT[dst] = wT[i]
+                    candD[dst] = wD[i]
+                    candCI[dst] = wCI[i]
+                    candTC[dst] = wTC[i]
+                    dst++
                 }
 
-                if (bestLayout == null ||
+                // Pass 1: forward earliest start
+                var feasible = true
+                for (k in 0 until m) {
+                    val ct = candT[k]
+                    val limit = if (hasAnyDeps) minOf(wEnd, depMaxEndBuf[ct]) else wEnd
+                    maxEndBuf[k] = limit
+                    val depMin = when {
+                        hasAnyDeps -> depMinStartBuf[ct]
+                        k == pos -> extraMinStart
+                        else -> wStart
+                    }
+                    val prevC = if (k == 0) {
+                        wStart
+                    } else {
+                        esBuf[k - 1] + candD[k - 1] + bufferMatrix[candT[k - 1] * n + ct]
+                    }
+                    val earliest = maxOf(wStart, depMin, prevC)
+                    if (earliest + candD[k] > limit) {
+                        feasible = false
+                        break
+                    }
+                    esBuf[k] = earliest
+                }
+                if (!feasible) continue
+
+                // Pass 2: backward latest start
+                lsBuf[m - 1] = maxEndBuf[m - 1] - candD[m - 1]
+                if (lsBuf[m - 1] < esBuf[m - 1]) continue
+                for (k in m - 2 downTo 0) {
+                    val nextLimit = lsBuf[k + 1] - bufferMatrix[candT[k] * n + candT[k + 1]] - candD[k]
+                    val ownLimit = maxEndBuf[k] - candD[k]
+                    val latest = minOf(ownLimit, nextLimit)
+                    if (latest < esBuf[k]) {
+                        feasible = false
+                        break
+                    }
+                    lsBuf[k] = latest
+                }
+                if (!feasible) continue
+
+                // Pass 3: anchor previously confirmed single-block tasks
+                for (k in 0 until m) {
+                    val low = if (k == 0) {
+                        esBuf[0]
+                    } else {
+                        maxOf(esBuf[k], enBuf[k - 1] + bufferMatrix[candT[k - 1] * n + candT[k]])
+                    }
+                    val high = lsBuf[k]
+                    if (low > high) {
+                        feasible = false
+                        break
+                    }
+                    val ct = candT[k]
+                    val ps = prevStartArr[ct]
+                    val chosen = if (wasPrevArr[ct] && ps >= 0 && candTC[k] == 1) {
+                        ps.coerceIn(low, high)
+                    } else {
+                        low
+                    }
+                    stBuf[k] = chosen
+                    enBuf[k] = chosen + candD[k]
+                }
+                if (!feasible) continue
+
+                // Slivers + local score
+                var slivers = 0
+                val headGap = stBuf[0] - wStart
+                if (headGap in 1 until SLIVER_THRESHOLD_MINUTES) slivers++
+                for (k in 0 until m - 1) {
+                    val buf = bufferMatrix[candT[k] * n + candT[k + 1]]
+                    val midGap = (stBuf[k + 1] - enBuf[k]) - buf
+                    if (midGap in 1 until SLIVER_THRESHOLD_MINUTES) slivers++
+                }
+                val tailGap = wEnd - enBuf[m - 1]
+                if (tailGap in 1 until SLIVER_THRESHOLD_MINUTES) slivers++
+
+                var localJ2 = 0.0
+                var localPosJ3 = 0.0
+                for (k in 0 until m) {
+                    val ct = candT[k]
+                    val ps = prevStartArr[ct]
+                    if (wasPrevArr[ct] && ps >= 0 && candTC[k] == 1) {
+                        localJ2 -= 0.25 * (abs(stBuf[k] - ps) / 60.0)
+                    }
+                    localPosJ3 += blockPosJ3Fast(ct, stBuf[k], candD[k])
+                }
+                val localJ3 = localPosJ3 - SLIVER_PENALTY * slivers
+
+                if (!found ||
                     localJ2 > bestLocalJ2 + LexicographicScore.EPSILON ||
                     (abs(localJ2 - bestLocalJ2) <= LexicographicScore.EPSILON && localJ3 > bestLocalJ3 + LexicographicScore.EPSILON)
                 ) {
-                    bestLayout = layout
+                    found = true
                     bestLocalJ2 = localJ2
                     bestLocalJ3 = localJ3
+                    lastInsertSlivers = slivers
+                    lastInsertPosJ3 = localPosJ3
+                    lastInsertPlacedStart = stBuf[pos]
+                    lastInsertPlacedEnd = enBuf[pos]
+                    for (k in 0 until m) {
+                        bestCandT[k] = candT[k]
+                        bestCandD[k] = candD[k]
+                        bestCandCI[k] = candCI[k]
+                        bestCandTC[k] = candTC[k]
+                        bestCandSt[k] = stBuf[k]
+                        bestCandEn[k] = enBuf[k]
+                    }
                 }
             }
-            return bestLayout
+            return found
         }
 
-        fun computeJ2PenaltyForSingleTaskPlacement(
-            task: PlannerTask,
-            window: TimeWindow,
-            block: ScheduledBlock,
-            isSplit: Boolean,
-        ): Double {
-            if (!task.wasInPreviousPlan) return 0.0
-            val samePlace = !isSplit && isSameWindow(task, window)
+        fun applyBestCandToWindow(wIdx: Int, newLen: Int, addedDur: Int) {
+            val wT = winTaskIdx[wIdx]
+            val wD = winDur[wIdx]
+            val wCI = winChunkIdx[wIdx]
+            val wTC = winTotalChunks[wIdx]
+            val wSt = winStarts[wIdx]
+            val wEn = winEnds[wIdx]
+            for (k in 0 until newLen) {
+                val t = bestCandT[k]
+                wT[k] = t
+                wD[k] = bestCandD[k]
+                wCI[k] = bestCandCI[k]
+                wTC[k] = bestCandTC[k]
+                wSt[k] = bestCandSt[k]
+                wEn[k] = bestCandEn[k]
+                if (bestCandCI[k] == bestCandTC[k]) {
+                    taskEndMin[t] = bestCandEn[k]
+                }
+                if (bestCandCI[k] == 1) {
+                    taskFirstStart[t] = bestCandSt[k]
+                }
+            }
+            winCount[wIdx] = newLen
+            winSlivers[wIdx] = lastInsertSlivers
+            winPosJ3[wIdx] = lastInsertPosJ3
+            windowUsedTaskMinutes[wIdx] += addedDur
+            totalRemainingWinMin -= addedDur
+        }
+
+        fun computeJ2PenaltyFast(tIdx: Int, wIdx: Int, startMin: Int, isSplit: Boolean): Double {
+            if (!wasPrevArr[tIdx]) return 0.0
+            val samePlace = !isSplit && sameWindowMat[tIdx][wIdx]
             val windowPenalty = if (samePlace) 0.0 else 1.0
-            val deltaMin = if (task.previousStartMin != null) abs(block.startMin - task.previousStartMin) else 0
+            val ps = prevStartArr[tIdx]
+            val deltaMin = if (ps >= 0) abs(startMin - ps) else 0
             return windowPenalty + 0.25 * (deltaMin / 60.0)
         }
 
@@ -512,226 +990,291 @@ object BoundedBnBSolver {
                 return
             }
 
-            // Pruning via admissible upper bounds (only when we have an incumbent)
-            if (bestScore.j1 > Double.NEGATIVE_INFINITY) {
-                val (ubJ1, ubJ3) = computeUpperBounds(idx, currentMinutes, currentCost, currentSplits)
-                val maxPossibleJ1 = currentJ1 + ubJ1
-                if (!context.stabilityFirst) {
-                    if (maxPossibleJ1 < bestScore.j1 - LexicographicScore.EPSILON) return
-                    if (abs(maxPossibleJ1 - bestScore.j1) <= LexicographicScore.EPSILON) {
-                        if (currentJ2 < bestScore.j2 - LexicographicScore.EPSILON) return
-                        if (abs(currentJ2 - bestScore.j2) <= LexicographicScore.EPSILON &&
-                            ubJ3 < bestScore.j3 - LexicographicScore.EPSILON
-                        ) {
-                            return
-                        }
-                    }
-                } else {
-                    // Stability-first lexicographic order: (J2, J1, J3)
-                    if (currentJ2 < bestScore.j1 - LexicographicScore.EPSILON) return
-                    if (abs(currentJ2 - bestScore.j1) <= LexicographicScore.EPSILON &&
-                        maxPossibleJ1 < bestScore.j2 - LexicographicScore.EPSILON
-                    ) {
-                        return
-                    }
-                }
+            if (shouldPruneNode(idx, currentJ1, currentJ2, currentMinutes, currentCost, currentSplits)) {
+                return
             }
 
-            val task = eligible[idx]
+            val dur = durArr[idx]
+            val cost = costArr[idx]
 
-            // Check H5 dependencies: all predecessors must be scheduled!
+            // Check H5 dependencies: all predecessors must be scheduled
             var depsSatisfied = true
             var requiredStartMin = fixedDepMinStart[idx]
-            for (p in predIndices[idx]) {
-                if (!scheduledFlag[p]) {
-                    depsSatisfied = false
-                    break
-                }
-                if (taskEndMin[p] > requiredStartMin) {
-                    requiredStartMin = taskEndMin[p]
+            if (hasAnyDeps) {
+                for (p in predIndices[idx]) {
+                    if (!scheduledFlag[p]) {
+                        depsSatisfied = false
+                        break
+                    }
+                    if (taskEndMin[p] > requiredStartMin) {
+                        requiredStartMin = taskEndMin[p]
+                    }
                 }
             }
 
-            val canAffordLoad = currentMinutes + task.estimatedMinutes <= context.loadCap
-            val canAffordBudget = context.budgetRemaining == null ||
-                currentCost + task.estimatedCost <= context.budgetRemaining + 1e-9
+            val canAffordLoad = currentMinutes + dur <= context.loadCap
+            val canAffordBudget = budgetLimit == null || currentCost + cost <= budgetLimit + 1e-9
 
             if (depsSatisfied && canAffordLoad && canAffordBudget) {
-                val depMinStarts = buildCurrentDepMinStarts()
-                val depMaxEnds = buildCurrentDependentMaxEnds()
-
-                // 1. Single-window placements (ordered: previousWindow first, then best J3 fit)
-                val singleWindowOrder = (0 until wCount)
-                    .filter { wIdx ->
-                        !rejectedWin[idx][wIdx] &&
-                            windows[wIdx].endMin >= requiredStartMin + task.estimatedMinutes &&
-                            windows[wIdx].durationMinutes - windowUsedTaskMinutes[wIdx] >= task.estimatedMinutes
+                // 1. Single-window placements (zero-allocation in-place insertion sort)
+                val orderArr = singleWinOrderByDepth[idx]
+                val scoreArr = singleWinScoreByDepth[idx]
+                var candWinCount = 0
+                val rej = rejectedWin[idx]
+                val sameW = sameWindowMat[idx]
+                val mJ3 = maxWindowJ3[idx]
+                val isPrev = wasPrevArr[idx]
+                for (wIdx in 0 until wCount) {
+                    if (rej[wIdx]) continue
+                    val rem = winDurArr[wIdx] - windowUsedTaskMinutes[wIdx]
+                    if (rem < dur || winEndArr[wIdx] < requiredStartMin + dur) continue
+                    val prevBonus = if (isPrev && sameW[wIdx]) 100.0 else 0.0
+                    val tightness = (rem - dur) * 1e-5
+                    val keyScore = prevBonus + mJ3[wIdx] - tightness
+                    var pos = candWinCount
+                    while (pos > 0 && scoreArr[pos - 1] < keyScore) {
+                        orderArr[pos] = orderArr[pos - 1]
+                        scoreArr[pos] = scoreArr[pos - 1]
+                        pos--
                     }
-                    .sortedWith(
-                        compareByDescending<Int> { wIdx ->
-                            if (task.wasInPreviousPlan && isSameWindow(task, windows[wIdx])) 1 else 0
-                        }.thenByDescending { wIdx ->
-                            maxWindowJ3[idx][wIdx]
-                        }.thenBy { wIdx ->
-                            windows[wIdx].durationMinutes - windowUsedTaskMinutes[wIdx] - task.estimatedMinutes
-                        }.thenBy { it },
-                    )
+                    orderArr[pos] = wIdx
+                    scoreArr[pos] = keyScore
+                    candWinCount++
+                }
 
-                for (wIdx in singleWindowOrder) {
+                val saveT = singleSaveT[idx]
+                val saveD = singleSaveD[idx]
+                val saveCI = singleSaveCI[idx]
+                val saveTC = singleSaveTC[idx]
+                val saveSt = singleSaveSt[idx]
+                val saveEn = singleSaveEn[idx]
+                val saveTEnd = singleSaveTaskEnd[idx]
+                val saveTFirst = singleSaveTaskFirstStart[idx]
+
+                var placedSingleMaxJ3 = Double.NEGATIVE_INFINITY
+
+                for (c in 0 until candWinCount) {
                     if (budgetExceeded) return
-                    val entry = ChunkEntry(
-                        task = task,
-                        durationMinutes = task.estimatedMinutes,
-                        chunkIndex = 1,
-                        totalChunks = 1,
-                    )
-                    val newLayout = tryInsertIntoWindow(wIdx, entry, depMinStarts, depMaxEnds) ?: continue
-                    val placedBlock = newLayout.blocks.first { it.taskId == task.id }
+                    val wIdx = orderArr[c]
+                    if (!tryInsertIntoWindowFast(wIdx, idx, dur, 1, 1, requiredStartMin)) continue
 
-                    // Save old window state
-                    val prevEntries = ArrayList(windowEntries[wIdx])
-                    val prevLayout = windowLayouts[wIdx]
-                    val prevUsed = windowUsedTaskMinutes[wIdx]
+                    val placedStart = lastInsertPlacedStart
+                    val placedEnd = lastInsertPlacedEnd
+                    if (mJ3[wIdx] > placedSingleMaxJ3) placedSingleMaxJ3 = mJ3[wIdx]
+
+                    // Save old window state into depth-indexed primitive arrays
+                    val oldLen = winCount[wIdx]
+                    val oldSlivers = winSlivers[wIdx]
+                    val oldPosJ3 = winPosJ3[wIdx]
+                    val wT = winTaskIdx[wIdx]
+                    val wD = winDur[wIdx]
+                    val wCI = winChunkIdx[wIdx]
+                    val wTC = winTotalChunks[wIdx]
+                    val wSt = winStarts[wIdx]
+                    val wEn = winEnds[wIdx]
+                    for (k in 0 until oldLen) {
+                        val ot = wT[k]
+                        saveT[k] = ot
+                        saveD[k] = wD[k]
+                        saveCI[k] = wCI[k]
+                        saveTC[k] = wTC[k]
+                        saveSt[k] = wSt[k]
+                        saveEn[k] = wEn[k]
+                        saveTEnd[k] = taskEndMin[ot]
+                        saveTFirst[k] = taskFirstStart[ot]
+                    }
 
                     // Apply
-                    windowEntries[wIdx].clear()
-                    windowEntries[wIdx].addAll(newLayout.entries)
-                    windowLayouts[wIdx] = newLayout
-                    windowUsedTaskMinutes[wIdx] = newLayout.totalTaskMinutes
+                    applyBestCandToWindow(wIdx, oldLen + 1, dur)
                     scheduledFlag[idx] = true
-                    taskEndMin[idx] = placedBlock.endMin
-                    taskMaxJ3Assigned[idx] = maxWindowJ3[idx][wIdx]
+                    taskEndMin[idx] = placedEnd
+                    taskFirstStart[idx] = placedStart
+                    taskMaxJ3Assigned[idx] = mJ3[wIdx]
 
-                    // Refresh endMin of any shifted tasks in the same window
-                    val savedEndMins = saveWindowEndMins(prevEntries, taskIndexById, taskEndMin)
-                    updateWindowEndMins(newLayout, taskIndexById, taskEndMin)
-
-                    val j2Step = -computeJ2PenaltyForSingleTaskPlacement(task, windows[wIdx], placedBlock, isSplit = false)
+                    val j2Step = -computeJ2PenaltyFast(idx, wIdx, placedStart, isSplit = false)
                     dfs(
                         idx = idx + 1,
                         currentJ1 = currentJ1 + j1Values[idx],
                         currentJ2 = currentJ2 + j2Step,
-                        currentMinutes = currentMinutes + task.estimatedMinutes,
-                        currentCost = currentCost + task.estimatedCost,
+                        currentMinutes = currentMinutes + dur,
+                        currentCost = currentCost + cost,
                         currentSplits = currentSplits,
                     )
 
                     // Undo
-                    restoreWindowEndMins(savedEndMins, taskEndMin)
                     scheduledFlag[idx] = false
                     taskEndMin[idx] = -1
+                    taskFirstStart[idx] = -1
                     taskMaxJ3Assigned[idx] = 0.0
-                    windowEntries[wIdx].clear()
-                    windowEntries[wIdx].addAll(prevEntries)
-                    windowLayouts[wIdx] = prevLayout
-                    windowUsedTaskMinutes[wIdx] = prevUsed
+                    for (k in 0 until oldLen) {
+                        val ot = saveT[k]
+                        wT[k] = ot
+                        wD[k] = saveD[k]
+                        wCI[k] = saveCI[k]
+                        wTC[k] = saveTC[k]
+                        wSt[k] = saveSt[k]
+                        wEn[k] = saveEn[k]
+                        taskEndMin[ot] = saveTEnd[k]
+                        taskFirstStart[ot] = saveTFirst[k]
+                    }
+                    winCount[wIdx] = oldLen
+                    winSlivers[wIdx] = oldSlivers
+                    winPosJ3[wIdx] = oldPosJ3
+                    windowUsedTaskMinutes[wIdx] -= dur
+                    totalRemainingWinMin += dur
                 }
 
                 // 2. Multi-window split placements (H6: only if splittable & feasible chunks >= minChunkMinutes)
-                val minChunk = effectiveMinChunk(task)
-                if (task.splittable && task.maxChunks >= 2 && task.estimatedMinutes >= 2 * minChunk) {
-                    val splitPlans = generateSplitCandidates(
-                        task = task,
-                        minChunk = minChunk,
-                        requiredStartMin = requiredStartMin,
-                        windows = windows,
-                        windowUsedTaskMinutes = windowUsedTaskMinutes,
-                        rejectedWinForTask = rejectedWin[idx],
-                        maxWindowJ3ForTask = maxWindowJ3[idx],
-                    )
-                    for (splitPlan in splitPlans) {
-                        if (budgetExceeded) return
-                        val kChunks = splitPlan.size
-
-                        // Save state for involved windows
-                        val savedWindows = splitPlan.map { (wIdx, _) ->
-                            Triple(wIdx, ArrayList(windowEntries[wIdx]), windowLayouts[wIdx])
-                        }
-                        val savedUsed = splitPlan.map { (wIdx, _) -> wIdx to windowUsedTaskMinutes[wIdx] }
-                        val savedEnds = mutableListOf<Pair<Int, Int>>()
-
-                        var allFit = true
-                        var maxChunkEnd = -1
-                        var firstChunkBlock: ScheduledBlock? = null
-                        var weightedMaxJ3 = 0.0
-                        var prevChunkEnd = requiredStartMin
-
-                        for (cIdx in 0 until kChunks) {
-                            val (wIdx, chunkDur) = splitPlan[cIdx]
-                            val chunkEntry = ChunkEntry(
-                                task = task,
-                                durationMinutes = chunkDur,
-                                chunkIndex = cIdx + 1,
-                                totalChunks = kChunks,
-                            )
-                            val chunkDepMin = HashMap(depMinStarts)
-                            val curMin = chunkDepMin[task.id] ?: 0
-                            if (prevChunkEnd > curMin) chunkDepMin[task.id] = prevChunkEnd
-
-                            val newLayout = tryInsertIntoWindow(wIdx, chunkEntry, chunkDepMin, depMaxEnds)
-                            if (newLayout == null) {
-                                allFit = false
-                                break
+                val minChunk = minChunkArr[idx]
+                if (!budgetExceeded &&
+                    splittableArr[idx] &&
+                    maxChunksArr[idx] >= 2 &&
+                    dur >= 2 * minChunk
+                ) {
+                    // Skip splitting when adding a split is already provably pruned or strictly dominated at leaf
+                    val extraSplitsForBound = if (placedSingleMaxJ3.isFinite()) 1 else 0
+                    val leafSingleDominates = idx == n - 1 && !hasAnyPrevTasks && placedSingleMaxJ3.isFinite() && run {
+                        var maxAvailJ3 = Double.NEGATIVE_INFINITY
+                        for (w in 0 until wCount) {
+                            if (!rej[w] && winDurArr[w] - windowUsedTaskMinutes[w] >= minChunk && mJ3[w] > maxAvailJ3) {
+                                maxAvailJ3 = mJ3[w]
                             }
-                            val placedBlock = newLayout.blocks.first {
-                                it.taskId == task.id && it.chunkIndex == cIdx + 1
+                        }
+                        maxAvailJ3 - SPLIT_PENALTY + 2.0 * SLIVER_PENALTY <= placedSingleMaxJ3 - LexicographicScore.EPSILON
+                    }
+                    if (!leafSingleDominates &&
+                        !shouldPruneNode(
+                            fromIdx = idx,
+                            currentJ1 = currentJ1,
+                            currentJ2 = currentJ2,
+                            currentMinutes = currentMinutes,
+                            currentCost = currentCost,
+                            currentSplits = currentSplits,
+                            extraSplits = extraSplitsForBound,
+                            extraJ2Penalty = 0.0,
+                        )
+                    ) {
+                        val splitPlans = generateSplitCandidates(
+                            task = eligible[idx],
+                            minChunk = minChunk,
+                            requiredStartMin = requiredStartMin,
+                            windows = windows,
+                            windowUsedTaskMinutes = windowUsedTaskMinutes,
+                            rejectedWinForTask = rej,
+                            maxWindowJ3ForTask = mJ3,
+                        )
+                        for (splitPlan in splitPlans) {
+                            if (budgetExceeded) return
+                            val kChunks = splitPlan.size
+                            val savedWins = IntArray(kChunks)
+                            val savedLens = IntArray(kChunks)
+                            val savedSlivs = IntArray(kChunks)
+                            val savedPosJ3s = DoubleArray(kChunks)
+                            val savedDursAdded = IntArray(kChunks)
+                            val savedWinT = Array(kChunks) { IntArray(0) }
+                            val savedWinD = Array(kChunks) { IntArray(0) }
+                            val savedWinCI = Array(kChunks) { IntArray(0) }
+                            val savedWinTC = Array(kChunks) { IntArray(0) }
+                            val savedWinSt = Array(kChunks) { IntArray(0) }
+                            val savedWinEn = Array(kChunks) { IntArray(0) }
+                            val savedWinTEnd = Array(kChunks) { IntArray(0) }
+                            val savedWinTFirst = Array(kChunks) { IntArray(0) }
+
+                            var appliedChunks = 0
+                            var allFit = true
+                            var maxChunkEnd = -1
+                            var firstChunkStart = -1
+                            var weightedMaxJ3 = 0.0
+                            var prevChunkEnd = requiredStartMin
+
+                            for (cIdx in 0 until kChunks) {
+                                val (wIdx, chunkDur) = splitPlan[cIdx]
+                                if (!tryInsertIntoWindowFast(wIdx, idx, chunkDur, cIdx + 1, kChunks, prevChunkEnd)) {
+                                    allFit = false
+                                    break
+                                }
+                                val oldLen = winCount[wIdx]
+                                savedWins[cIdx] = wIdx
+                                savedLens[cIdx] = oldLen
+                                savedSlivs[cIdx] = winSlivers[wIdx]
+                                savedPosJ3s[cIdx] = winPosJ3[wIdx]
+                                savedDursAdded[cIdx] = chunkDur
+                                if (oldLen > 0) {
+                                    val wT = winTaskIdx[wIdx]
+                                    savedWinT[cIdx] = wT.copyOf(oldLen)
+                                    savedWinD[cIdx] = winDur[wIdx].copyOf(oldLen)
+                                    savedWinCI[cIdx] = winChunkIdx[wIdx].copyOf(oldLen)
+                                    savedWinTC[cIdx] = winTotalChunks[wIdx].copyOf(oldLen)
+                                    savedWinSt[cIdx] = winStarts[wIdx].copyOf(oldLen)
+                                    savedWinEn[cIdx] = winEnds[wIdx].copyOf(oldLen)
+                                    savedWinTEnd[cIdx] = IntArray(oldLen) { taskEndMin[wT[it]] }
+                                    savedWinTFirst[cIdx] = IntArray(oldLen) { taskFirstStart[wT[it]] }
+                                }
+                                applyBestCandToWindow(wIdx, oldLen + 1, chunkDur)
+                                appliedChunks++
+
+                                if (cIdx == 0) firstChunkStart = lastInsertPlacedStart
+                                prevChunkEnd = lastInsertPlacedEnd
+                                if (lastInsertPlacedEnd > maxChunkEnd) maxChunkEnd = lastInsertPlacedEnd
+                                weightedMaxJ3 += mJ3[wIdx] * (chunkDur.toDouble() / dur.toDouble())
                             }
-                            savedEnds += saveWindowEndMins(windowEntries[wIdx], taskIndexById, taskEndMin)
-                            windowEntries[wIdx].clear()
-                            windowEntries[wIdx].addAll(newLayout.entries)
-                            windowLayouts[wIdx] = newLayout
-                            windowUsedTaskMinutes[wIdx] = newLayout.totalTaskMinutes
-                            updateWindowEndMins(newLayout, taskIndexById, taskEndMin)
 
-                            if (cIdx == 0) firstChunkBlock = placedBlock
-                            prevChunkEnd = placedBlock.endMin
-                            if (placedBlock.endMin > maxChunkEnd) maxChunkEnd = placedBlock.endMin
-                            weightedMaxJ3 += maxWindowJ3[idx][wIdx] * (chunkDur.toDouble() / task.estimatedMinutes.toDouble())
+                            if (allFit && firstChunkStart >= 0) {
+                                scheduledFlag[idx] = true
+                                taskEndMin[idx] = maxChunkEnd
+                                taskFirstStart[idx] = firstChunkStart
+                                taskMaxJ3Assigned[idx] = weightedMaxJ3
+
+                                val j2Step = -computeJ2PenaltyFast(idx, splitPlan[0].first, firstChunkStart, isSplit = true)
+                                dfs(
+                                    idx = idx + 1,
+                                    currentJ1 = currentJ1 + j1Values[idx],
+                                    currentJ2 = currentJ2 + j2Step,
+                                    currentMinutes = currentMinutes + dur,
+                                    currentCost = currentCost + cost,
+                                    currentSplits = currentSplits + (kChunks - 1),
+                                )
+                            }
+
+                            // Undo all applied chunks in reverse order
+                            scheduledFlag[idx] = false
+                            taskEndMin[idx] = -1
+                            taskFirstStart[idx] = -1
+                            taskMaxJ3Assigned[idx] = 0.0
+                            for (cIdx in appliedChunks - 1 downTo 0) {
+                                val wIdx = savedWins[cIdx]
+                                val oldLen = savedLens[cIdx]
+                                val wT = winTaskIdx[wIdx]
+                                val wD = winDur[wIdx]
+                                val wCI = winChunkIdx[wIdx]
+                                val wTC = winTotalChunks[wIdx]
+                                val wSt = winStarts[wIdx]
+                                val wEn = winEnds[wIdx]
+                                for (k in 0 until oldLen) {
+                                    val ot = savedWinT[cIdx][k]
+                                    wT[k] = ot
+                                    wD[k] = savedWinD[cIdx][k]
+                                    wCI[k] = savedWinCI[cIdx][k]
+                                    wTC[k] = savedWinTC[cIdx][k]
+                                    wSt[k] = savedWinSt[cIdx][k]
+                                    wEn[k] = savedWinEn[cIdx][k]
+                                    taskEndMin[ot] = savedWinTEnd[cIdx][k]
+                                    taskFirstStart[ot] = savedWinTFirst[cIdx][k]
+                                }
+                                winCount[wIdx] = oldLen
+                                winSlivers[wIdx] = savedSlivs[cIdx]
+                                winPosJ3[wIdx] = savedPosJ3s[cIdx]
+                                windowUsedTaskMinutes[wIdx] -= savedDursAdded[cIdx]
+                                totalRemainingWinMin += savedDursAdded[cIdx]
+                            }
                         }
-
-                        if (allFit && firstChunkBlock != null) {
-                            scheduledFlag[idx] = true
-                            taskEndMin[idx] = maxChunkEnd
-                            taskMaxJ3Assigned[idx] = weightedMaxJ3
-
-                            val firstWindow = windows[splitPlan[0].first]
-                            val j2Step = -computeJ2PenaltyForSingleTaskPlacement(
-                                task = task,
-                                window = firstWindow,
-                                block = firstChunkBlock,
-                                isSplit = true,
-                            )
-
-                            dfs(
-                                idx = idx + 1,
-                                currentJ1 = currentJ1 + j1Values[idx],
-                                currentJ2 = currentJ2 + j2Step,
-                                currentMinutes = currentMinutes + task.estimatedMinutes,
-                                currentCost = currentCost + task.estimatedCost,
-                                currentSplits = currentSplits + (kChunks - 1),
-                            )
-                        }
-
-                        // Undo all involved windows
-                        scheduledFlag[idx] = false
-                        taskEndMin[idx] = -1
-                        taskMaxJ3Assigned[idx] = 0.0
-                        for ((wIdx, oldEntries, oldLayout) in savedWindows) {
-                            windowEntries[wIdx].clear()
-                            windowEntries[wIdx].addAll(oldEntries)
-                            windowLayouts[wIdx] = oldLayout
-                        }
-                        for ((wIdx, oldUsed) in savedUsed) {
-                            windowUsedTaskMinutes[wIdx] = oldUsed
-                        }
-                        restoreWindowEndMins(savedEnds, taskEndMin)
                     }
                 }
             }
 
             // 3. Skip branch (do not schedule task today)
             if (!budgetExceeded) {
-                val skipJ2Penalty = if (task.wasInPreviousPlan) -3.0 else 0.0
+                val skipJ2Penalty = if (wasPrevArr[idx]) -3.0 else 0.0
                 dfs(
                     idx = idx + 1,
                     currentJ1 = currentJ1,
@@ -1215,8 +1758,9 @@ object BoundedBnBSolver {
         while (ready.isNotEmpty()) {
             ready.sortWith(
                 compareBy<String> { taskById.getValue(it).splittable }
-                    .thenBy { mrvScore[it] ?: Int.MAX_VALUE }
+                    .thenBy { if ((mrvScore[it] ?: Int.MAX_VALUE) <= 1) 0 else 1 }
                     .thenByDescending { j1Score[it] ?: 0.0 }
+                    .thenBy { mrvScore[it] ?: Int.MAX_VALUE }
                     .thenByDescending { taskById.getValue(it).estimatedMinutes }
                     .thenBy { it },
             )
@@ -1240,37 +1784,6 @@ object BoundedBnBSolver {
         }
 
         return ordered to blocked
-    }
-
-    private fun saveWindowEndMins(
-        entries: List<ChunkEntry>,
-        taskIndexById: Map<String, Int>,
-        taskEndMin: IntArray,
-    ): List<Pair<Int, Int>> = entries.mapNotNull { entry ->
-        val tIdx = taskIndexById[entry.task.id] ?: return@mapNotNull null
-        tIdx to taskEndMin[tIdx]
-    }
-
-    private fun updateWindowEndMins(
-        layout: WindowLayoutResult,
-        taskIndexById: Map<String, Int>,
-        taskEndMin: IntArray,
-    ) {
-        for (block in layout.blocks) {
-            val tIdx = taskIndexById[block.taskId] ?: continue
-            if (block.chunkIndex == block.totalChunks) {
-                taskEndMin[tIdx] = block.endMin
-            }
-        }
-    }
-
-    private fun restoreWindowEndMins(
-        saved: List<Pair<Int, Int>>,
-        taskEndMin: IntArray,
-    ) {
-        for ((tIdx, oldEnd) in saved) {
-            taskEndMin[tIdx] = oldEnd
-        }
     }
 
     private fun elapsedMillis(startNs: Long): Long =
